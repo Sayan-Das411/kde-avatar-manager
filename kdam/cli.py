@@ -15,6 +15,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from . import config as _cfg_mod
+from . import dedup as dedup_mod
 from . import kde, rotator, scanner  # noqa: F401
 
 # Import all shared helpers from _cli_shared so tests/submodules can find them
@@ -248,9 +250,16 @@ def help_cmd(command_name: tuple) -> None:
 
     console.print(
         _section(
-            "Maintenance",
+            "Maintenance & Deduplication",
             [
                 ("resync", "Relink registry entries after moving files in a file manager"),
+                ("dedup", "Find exact & visually similar duplicates across registered images"),
+                ("dedup -d <dir> [--depth N]", "Check specific/external folder(s) up to N levels deep"),
+                ("dedup <paths_or_globs...>", "Compare specific images, folders, or wildcards (*.jpg)"),
+                ("dedup -i", "Interactively resolve groups (keep/disable/remove/delete/ignore)"),
+                ("dedup ignore <img1> <img2>", "Whitelist a pair as NOT duplicates"),
+                ("dedup unignore | ignored", "Remove or list ignored pairs"),
+                ("dedup stats | prune", "Show dedup index stats or prune deleted files from cache"),
             ],
         )
     )
@@ -595,6 +604,17 @@ def add(paths: tuple[Path, ...], no_editor: bool) -> None:
         db.set(abs_path, entry)
         db.save()
         console.print(f"[green]✓ Added and configured: {path.name}[/green]")
+        if _cfg_mod.DEDUP_DB_FILE.exists():
+            try:
+                dupes = dedup_mod.quick_check_against_registered(abs_path, db)
+                for m in dupes[:3]:
+                    other = m.path_b if m.path_a == abs_path else m.path_a
+                    console.print(
+                        f"  [yellow]⚠ Possible {m.kind} duplicate of registered image:[/yellow] "
+                        f"{Path(other).name} [dim]({m.confidence:.0%}) — run 'kdam dedup' to review[/dim]"
+                    )
+            except Exception:
+                pass
 
 
 # ── remove ────────────────────────────────────────────────────────────────────
@@ -646,10 +666,13 @@ def remove(paths: tuple[str, ...], stale: bool, delete_file: bool, all_uncfg: bo
         if not stale_dict:
             console.print("[green]No stale/missing images found in registry.[/green]")
             return
-        for abs_path in list(stale_dict.keys()):
+        removed_paths = list(stale_dict.keys())
+        for abs_path in removed_paths:
             db.remove(abs_path)
             console.print(f"[green]✓ Removed stale entry:[/green] {Path(abs_path).name}")
         db.save()
+        if _cfg_mod.DEDUP_DB_FILE.exists():
+            dedup_mod.DedupDB().remove_paths(removed_paths)
         return
 
     if all_uncfg:
@@ -662,7 +685,8 @@ def remove(paths: tuple[str, ...], stale: bool, delete_file: bool, all_uncfg: bo
             console.print(f"  [dim]{p}[/dim]")
         if not click.confirm(f"Remove {len(uncfg)} unconfigured image(s) from registry?"):
             return
-        for p in list(uncfg.keys()):
+        removed_paths = list(uncfg.keys())
+        for p in removed_paths:
             db.remove(p)
             if delete_file:
                 try:
@@ -684,6 +708,8 @@ def remove(paths: tuple[str, ...], stale: bool, delete_file: bool, all_uncfg: bo
             else:
                 console.print(f"[green]✓ Removed:[/green] {Path(p).name}")
         db.save()
+        if _cfg_mod.DEDUP_DB_FILE.exists():
+            dedup_mod.DedupDB().remove_paths(removed_paths)
         return
 
     if not paths:
@@ -694,6 +720,7 @@ def remove(paths: tuple[str, ...], stale: bool, delete_file: bool, all_uncfg: bo
         console.print("[dim]Example: kdam remove --stale[/dim]")
         return
 
+    removed_paths_explicit: list[str] = []
     for path in paths:
         abs_path = _resolve_image_path(path, db) or str(Path(path).expanduser().resolve())
 
@@ -702,6 +729,7 @@ def remove(paths: tuple[str, ...], stale: bool, delete_file: bool, all_uncfg: bo
             continue
 
         db.remove(abs_path)
+        removed_paths_explicit.append(abs_path)
 
         if delete_file and Path(abs_path).exists():
             Path(abs_path).unlink()
@@ -712,6 +740,8 @@ def remove(paths: tuple[str, ...], stale: bool, delete_file: bool, all_uncfg: bo
             console.print(f"[green]✓ Removed from registry: {Path(abs_path).name}[/green]")
 
     db.save()
+    if removed_paths_explicit and _cfg_mod.DEDUP_DB_FILE.exists():
+        dedup_mod.DedupDB().remove_paths(removed_paths_explicit)
 
 
 # ── unconfigure ───────────────────────────────────────────────────────────────
@@ -838,11 +868,17 @@ def rename_cmd(old_path: str, new_name: str) -> None:
         config.state.last_image_path = str(dst_p)
         config_modified = True
 
+    if str(src_p) in config.state.deck:
+        config.state.deck = [str(dst_p) if p == str(src_p) else p for p in config.state.deck]
+        config_modified = True
+
     if config_modified:
         save_config(config)
 
     # Update rotation log — line-aware replace avoids substring collisions
     _log_replace_path(str(src_p), str(dst_p))
+    if _cfg_mod.DEDUP_DB_FILE.exists():
+        dedup_mod.DedupDB().migrate_path(str(src_p), str(dst_p))
 
     console.print(f"[green]✓ Renamed on disk:[/green] {src_p.name} → [bold cyan]{dst_p.name}[/bold cyan]")
     console.print("[green]✓ Registry entry and crop settings updated.[/green]")
@@ -1663,75 +1699,82 @@ def resync() -> None:
 
     # Scan all configured directories for current files
     scan_results: dict[str, list[str]] = {}  # basename -> [abs_paths...]
+    seen_scan: set[str] = set()
     for d in config.directories:
-        dir_path = Path(d.path).expanduser()
-        if not dir_path.exists():
-            continue
-        pattern = "**/*" if d.recursive else "*"
-        for f in dir_path.glob(pattern):
-            if f.is_file() and f.suffix.lower() in scanner.SUPPORTED_EXTENSIONS:
-                name = f.name
-                full = str(f.resolve())
-                scan_results.setdefault(name, []).append(full)
+        dir_path = Path(d.path).expanduser().resolve()
+        for f in scanner._walk_directory(dir_path, d.recursive):
+            full = str(f)
+            if full not in seen_scan:
+                seen_scan.add(full)
+                scan_results.setdefault(f.name, []).append(full)
 
     auto_updated = 0
     ambiguous = 0
     missing = 0
 
     panic_path_r = str(Path(config.panic.path).resolve()) if config.panic.path else None
-    existing_keys = {str(Path(k).resolve()) for k in db.all()}
+    # Only treat *configured* entries as already claimed so that files moved and
+    # picked up as unconfigured by `kdam scan` can still be relinked cleanly.
+    claimed_keys = {str(Path(k).resolve()) for k, e in db.all().items() if e.configured}
+    all_keys = {str(Path(k).resolve()) for k in db.all()}
+    dedup_db_obj = dedup_mod.DedupDB() if _cfg_mod.DEDUP_DB_FILE.exists() else None
+
+    def _migrate_entry(old_p: str, new_p: str, old_entry: ImageEntry) -> None:
+        db.remove(old_p)
+        db.set(new_p, old_entry)
+        old_r = str(Path(old_p).resolve())
+        new_r = str(Path(new_p).resolve())
+        claimed_keys.discard(old_r)
+        if old_entry.configured:
+            claimed_keys.add(new_r)
+        all_keys.discard(old_r)
+        all_keys.add(new_r)
+        if panic_path_r and old_r == panic_path_r:
+            config.panic.path = new_p
+        if config.state.last_image_path and str(Path(config.state.last_image_path).resolve()) == old_r:
+            config.state.last_image_path = new_p
+        if old_r in config.state.deck or old_p in config.state.deck:
+            config.state.deck = [new_p if p in (old_p, old_r) else p for p in config.state.deck]
+        _log_replace_path(old_p, new_p)
+        if dedup_db_obj is not None:
+            dedup_db_obj.migrate_path(old_p, new_p)
 
     for old_path, entry in stale.items():
         name = Path(old_path).name
-        matches = scan_results.get(name, [])
-        # Exclude matches that are already registered under a different key
-        matches = [m for m in matches if m not in existing_keys]
+        all_matches = scan_results.get(name, [])
+        # Exclude matches already claimed by a *configured* entry; allow unconfigured
+        # placeholders (created when the user ran `kdam scan` before `kdam resync`).
+        matches = [m for m in all_matches if m not in claimed_keys]
 
         if len(matches) == 0:
-            console.print(f"  [red]✗[/red] [dim]{name}[/dim] — not found in configured directories")
+            configured_elsewhere = [m for m in all_matches if m in claimed_keys]
+            if configured_elsewhere:
+                console.print(
+                    f"  [yellow]![/yellow] [dim]{name}[/dim] — matching file is already configured at "
+                    f"[dim]{configured_elsewhere[0]}[/dim]"
+                )
+            else:
+                console.print(f"  [red]✗[/red] [dim]{name}[/dim] — not found in configured directories")
             missing += 1
 
         elif len(matches) == 1:
             new_path = matches[0]
-            # Move DB entry
-            db.remove(old_path)
-            db.set(new_path, entry)
-            existing_keys.discard(str(Path(old_path).resolve()))
-            existing_keys.add(str(Path(new_path).resolve()))
-            # Update config references
-            if panic_path_r and str(Path(old_path).resolve()) == panic_path_r:
-                config.panic.path = new_path
-            if config.state.last_image_path and str(Path(config.state.last_image_path).resolve()) == str(
-                Path(old_path).resolve()
-            ):
-                config.state.last_image_path = new_path
-            # Update log — use line-aware replace to avoid substring collisions
-            _log_replace_path(old_path, new_path)
+            _migrate_entry(old_path, new_path, entry)
             console.print(f"  [green]✓[/green] [dim]{name}[/dim] → [cyan]{new_path}[/cyan]")
             auto_updated += 1
 
         else:
             console.print(f"  [yellow]?[/yellow] [dim]{name}[/dim] — multiple matches:")
             for i, m in enumerate(matches, 1):
-                console.print(f"    [bold cyan]{i}.[/bold cyan] {m}")
+                tag = " [dim](unconfigured scan entry)[/dim]" if m in all_keys else ""
+                console.print(f"    [bold cyan]{i}.[/bold cyan] {m}{tag}")
             try:
                 choice = click.prompt(f"    Pick 1–{len(matches)}, or 0 to skip", type=int)
             except click.Abort:
                 choice = 0
             if 1 <= choice <= len(matches):
                 new_path = matches[choice - 1]
-                db.remove(old_path)
-                db.set(new_path, entry)
-                existing_keys.discard(str(Path(old_path).resolve()))
-                existing_keys.add(str(Path(new_path).resolve()))
-                if panic_path_r and str(Path(old_path).resolve()) == panic_path_r:
-                    config.panic.path = new_path
-                if config.state.last_image_path and str(Path(config.state.last_image_path).resolve()) == str(
-                    Path(old_path).resolve()
-                ):
-                    config.state.last_image_path = new_path
-                # Update log — use line-aware replace to avoid substring collisions
-                _log_replace_path(old_path, new_path)
+                _migrate_entry(old_path, new_path, entry)
                 console.print(f"  [green]✓[/green] Linked to {new_path}")
                 auto_updated += 1
             else:
@@ -2088,6 +2131,7 @@ def completion_cmd(shell_name: str | None) -> None:
 
 from .cli_backup import backup_cmd  # noqa: E402
 from .cli_config import config_cmd  # noqa: E402
+from .cli_dedup import dedup_cmd  # noqa: E402
 from .cli_dirs import dirs  # noqa: E402
 from .cli_panic import panic  # noqa: E402
 
@@ -2095,3 +2139,4 @@ cli.add_command(panic)
 cli.add_command(dirs)
 cli.add_command(config_cmd)
 cli.add_command(backup_cmd)
+cli.add_command(dedup_cmd)

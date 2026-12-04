@@ -18,6 +18,7 @@ _REAL_DATA_DIR = Path.home() / ".kde-avatar-manager"
 _REAL_CONFIG = _REAL_DATA_DIR / "config.json"
 _REAL_LOG = _REAL_DATA_DIR / "logs" / "rotation.log"
 _REAL_IMAGES = _REAL_DATA_DIR / "images.json"
+_REAL_DEDUP_DB = _REAL_DATA_DIR / "dedup.db"
 _REAL_BACKUP = _REAL_DATA_DIR / "backup.png"
 _REAL_PROC = _REAL_DATA_DIR / "processed"
 
@@ -40,6 +41,7 @@ def _guard_live_data(tmp_path_factory):
     snap_config = snap / "config.json"
     snap_log = snap / "rotation.log"
     snap_images = snap / "images.json"
+    snap_dedup = snap / "dedup.db"
     snap_backup = snap / "backup.png"
     snap_proc = snap / "processed"
     snap_service = snap / "kde-avatar-rotate.service"
@@ -51,6 +53,8 @@ def _guard_live_data(tmp_path_factory):
         shutil.copy2(_REAL_LOG, snap_log)
     if _REAL_IMAGES.exists():
         shutil.copy2(_REAL_IMAGES, snap_images)
+    if _REAL_DEDUP_DB.exists():
+        shutil.copy2(_REAL_DEDUP_DB, snap_dedup)
     if _REAL_BACKUP.exists():
         shutil.copy2(_REAL_BACKUP, snap_backup)
     if _REAL_PROC.exists():
@@ -77,6 +81,11 @@ def _guard_live_data(tmp_path_factory):
         shutil.copy2(snap_images, _REAL_IMAGES)
     elif _REAL_IMAGES.exists():
         _REAL_IMAGES.unlink()
+
+    if snap_dedup.exists():
+        shutil.copy2(snap_dedup, _REAL_DEDUP_DB)
+    elif _REAL_DEDUP_DB.exists():
+        _REAL_DEDUP_DB.unlink()
 
     if snap_backup.exists():
         shutil.copy2(snap_backup, _REAL_BACKUP)

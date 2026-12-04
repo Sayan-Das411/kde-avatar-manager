@@ -17,6 +17,7 @@ from pathlib import Path
 CONFIG_DIR: Path = Path.home() / ".kde-avatar-manager"
 CONFIG_FILE: Path = CONFIG_DIR / "config.json"
 IMAGES_FILE: Path = CONFIG_DIR / "images.json"
+DEDUP_DB_FILE: Path = CONFIG_DIR / "dedup.db"
 PROCESSED_DIR: Path = CONFIG_DIR / "processed"
 BACKUP_FILE: Path = CONFIG_DIR / "backup.png"
 LOGS_DIR: Path = CONFIG_DIR / "logs"

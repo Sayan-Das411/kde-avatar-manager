@@ -174,12 +174,12 @@ flowchart TD
 
 | File | Purpose |
 |------|---------|
-| [`__init__.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/__init__.py) | Exposes `__version__ = "1.0.0"` and `__author__` |
-| [`__main__.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/__main__.py) | Enables `python -m kdam` |
+| [`__init__.py`](kdam/__init__.py) | Exposes `__version__ = "1.0.0"` and `__author__` |
+| [`__main__.py`](kdam/__main__.py) | Enables `python -m kdam` |
 
 ---
 
-### 4.2 [`config.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/config.py) — Configuration & Paths
+### 4.2 [`config.py`](kdam/config.py) — Configuration & Paths
 
 **Responsibility:** Define all runtime paths, data structures, and atomic I/O for the configuration file.
 
@@ -258,7 +258,7 @@ classDiagram
 
 ---
 
-### 4.3 [`db.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/db.py) — Image Registry
+### 4.3 [`db.py`](kdam/db.py) — Image Registry
 
 **Responsibility:** JSON-backed registry (`images.json`) mapping resolved absolute paths → `ImageEntry`.
 
@@ -305,7 +305,7 @@ classDiagram
 
 ---
 
-### 4.4 [`scanner.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/scanner.py) — Directory Scanner
+### 4.4 [`scanner.py`](kdam/scanner.py) — Directory Scanner
 
 **Responsibility:** Walk configured directories and discover new image files.
 
@@ -327,7 +327,7 @@ scan(config, db) → (new_images: list[str], stale_paths: list[str])
 
 ---
 
-### 4.5 [`rotator.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/rotator.py) — Rotation Engine
+### 4.5 [`rotator.py`](kdam/rotator.py) — Rotation Engine
 
 **Responsibility:** Select the next image, process it (crop + resize), apply via D-Bus, update state, log, and notify.
 
@@ -372,7 +372,7 @@ A 1-hour cooldown (`_ERROR_NOTIFY_COOLDOWN_SECS = 3600`) persisted to `~/.kde-av
 
 ---
 
-### 4.6 [`editor.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/editor.py) — Crop Editor (PyQt5)
+### 4.6 [`editor.py`](kdam/editor.py) — Crop Editor (PyQt5)
 
 **Responsibility:** Interactive GUI for selecting a square crop region from a source image.
 
@@ -444,7 +444,7 @@ classDiagram
 
 ---
 
-### 4.7 [`kde.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/kde.py) — D-Bus / AccountsService Bridge
+### 4.7 [`kde.py`](kdam/kde.py) — D-Bus / AccountsService Bridge
 
 **Responsibility:** Set and read the KDE user avatar via the `org.freedesktop.Accounts` D-Bus interface.
 
@@ -459,7 +459,7 @@ classDiagram
 
 ---
 
-### 4.8 [`notify.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/notify.py) — Desktop Notifications
+### 4.8 [`notify.py`](kdam/notify.py) — Desktop Notifications
 
 **Responsibility:** Fire-and-forget desktop notifications via `notify-send`.
 
@@ -469,7 +469,7 @@ classDiagram
 
 ---
 
-### 4.9 [`backup.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/backup.py) — Backup & Restore
+### 4.9 [`backup.py`](kdam/backup.py) — Backup & Restore
 
 **Responsibility:** Create and restore portable `.tar.gz` archives of the full KDAM state.
 
@@ -504,7 +504,7 @@ kdam_backup_YYYYMMDD_HHMMSS.tar.gz
 
 ---
 
-### 4.10 [`_cli_shared.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/_cli_shared.py) — Shared CLI Utilities
+### 4.10 [`_cli_shared.py`](kdam/_cli_shared.py) — Shared CLI Utilities
 
 **Responsibility:** All utilities needed by multiple CLI modules; re-exported from `cli.py` for test compatibility.
 
@@ -543,7 +543,7 @@ kdam_backup_YYYYMMDD_HHMMSS.tar.gz
 
 ---
 
-### 4.11 [`cli.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/cli.py) — Root CLI Group & Leaf Commands
+### 4.11 [`cli.py`](kdam/cli.py) — Root CLI Group & Leaf Commands
 
 **Responsibility:** Defines the root `cli` Click group and all top-level leaf commands. Sub-groups (`config`, `dirs`, `panic`, `backup`) are registered here by being imported.
 
@@ -578,7 +578,7 @@ The root group is the Click entry point: `kdam = "kdam.cli:cli"`.
 
 ---
 
-### 4.12 [`cli_config.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/cli_config.py) — Config Sub-group
+### 4.12 [`cli_config.py`](kdam/cli_config.py) — Config Sub-group
 
 | Sub-command | Description |
 |-------------|-------------|
@@ -589,7 +589,7 @@ Config keys: `rotation.mode`, `rotation.order`, `rotation.interval`, `rotation.i
 
 ---
 
-### 4.13 [`cli_dirs.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/cli_dirs.py) — Dirs Sub-group
+### 4.13 [`cli_dirs.py`](kdam/cli_dirs.py) — Dirs Sub-group
 
 | Sub-command | Description |
 |-------------|-------------|
@@ -603,7 +603,7 @@ Config keys: `rotation.mode`, `rotation.order`, `rotation.interval`, `rotation.i
 
 ---
 
-### 4.14 [`cli_panic.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/cli_panic.py) — Panic Sub-group
+### 4.14 [`cli_panic.py`](kdam/cli_panic.py) — Panic Sub-group
 
 | Sub-command | Description |
 |-------------|-------------|
@@ -615,7 +615,7 @@ Config keys: `rotation.mode`, `rotation.order`, `rotation.interval`, `rotation.i
 
 ---
 
-### 4.15 [`cli_backup.py`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/kdam/cli_backup.py) — Backup Sub-group
+### 4.15 [`cli_backup.py`](kdam/cli_backup.py) — Backup Sub-group
 
 | Sub-command | Description |
 |-------------|-------------|
@@ -1048,7 +1048,7 @@ flowchart TD
 
 ## 13. Test Suite
 
-Located in [`tests/`](file:///home/mit/Projects/antigravity-manager/kdam/kde-avatar-manager/tests/), using `pytest` + `hypothesis`.
+Located in [`tests/`](tests/), using `pytest` + `hypothesis`.
 
 | Test File | Coverage Area |
 |-----------|--------------|

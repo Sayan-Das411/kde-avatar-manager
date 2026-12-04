@@ -35,7 +35,8 @@ echo "==> Creating/updating virtualenv at $VENV_DIR ..."
 python3 -m venv --system-site-packages "$VENV_DIR"
 
 echo "==> Installing/updating kde-avatar-manager in venv ..."
-"$VENV_DIR/bin/pip" install --quiet --force-reinstall "$SCRIPT_DIR"
+"$VENV_DIR/bin/pip" install --quiet "$SCRIPT_DIR"
+"$VENV_DIR/bin/pip" install --quiet --force-reinstall --no-deps "$SCRIPT_DIR"
 
 echo "==> Writing launcher at $WRAPPER ..."
 mkdir -p "$BIN_DIR"

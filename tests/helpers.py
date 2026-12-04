@@ -30,6 +30,7 @@ def _patch_paths(tmp: Path, monkeypatch) -> None:
     monkeypatch.setattr(cfg_mod, "CONFIG_DIR", tmp)
     monkeypatch.setattr(cfg_mod, "CONFIG_FILE", tmp / "config.json")
     monkeypatch.setattr(cfg_mod, "IMAGES_FILE", tmp / "images.json")
+    monkeypatch.setattr(cfg_mod, "DEDUP_DB_FILE", tmp / "dedup.db")
     monkeypatch.setattr(cfg_mod, "PROCESSED_DIR", tmp / "processed")
     monkeypatch.setattr(cfg_mod, "BACKUP_FILE", tmp / "backup.png")
     monkeypatch.setattr(cfg_mod, "LOGS_DIR", tmp / "logs")

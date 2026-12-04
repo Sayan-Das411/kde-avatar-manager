@@ -7,7 +7,7 @@ Handles creating portable backup archives containing:
 - Optional: all source image files and panic image files.
 
 Also handles smart restoration with automatic home directory remapping
-(e.g. /home/mit -> /home/newuser) and extraction of bundled images.
+(e.g. /home/olduser -> /home/newuser) and extraction of bundled images.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from typing import Any
 
 from kdam import __version__
 
+from . import config as _cfg_mod
 from .config import (
     BACKUP_FILE,
     CONFIG_DIR,
@@ -35,6 +36,7 @@ from .config import (
 from .db import ImageDB
 
 MANIFEST_FILENAME = "kdam_manifest.json"
+DEDUP_IGNORED_FILENAME = "dedup_ignored.json"
 
 
 def create_backup(
@@ -110,7 +112,19 @@ def create_backup(
             if BACKUP_FILE.exists():
                 tar.add(BACKUP_FILE, arcname="backup.png")
 
-            # 5. Source image files (if requested)
+            # 5. Ignored dedup pairs (lightweight whitelist, if any)
+            if _cfg_mod.DEDUP_DB_FILE.exists():
+                from .dedup import DedupDB
+
+                ignored_records = DedupDB().export_ignored_pairs()
+                if ignored_records:
+                    ig_bytes = json.dumps(ignored_records, indent=2).encode("utf-8")
+                    ig_ti = tarfile.TarInfo(name=DEDUP_IGNORED_FILENAME)
+                    ig_ti.size = len(ig_bytes)
+                    ig_ti.mtime = int(datetime.now().timestamp())
+                    tar.addfile(ig_ti, io.BytesIO(ig_bytes))
+
+            # 6. Source image files (if requested)
             if include_images:
                 for idx, img_p in enumerate(image_paths, 1):
                     arc_name = f"images/{idx:04d}_{img_p.name}"
@@ -269,8 +283,8 @@ def restore_backup(
 
                     dest_file = (img_dest_dir / dest_name).resolve()
                     # Guard: ensure resolved path stays inside the target directory.
-                    # startswith() is insufficient — "/home/mit/restored-evil" starts with
-                    # "/home/mit/restored". relative_to() raises ValueError if outside.
+                    # startswith() is insufficient — "/home/user/restored-evil" starts with
+                    # "/home/user/restored". relative_to() raises ValueError if outside.
                     try:
                         dest_file.relative_to(img_dest_dir.resolve())
                     except ValueError:
@@ -316,6 +330,19 @@ def restore_backup(
                     except Exception:
                         _imgs_tmp.unlink(missing_ok=True)
                         raise
+        except KeyError:
+            pass
+
+        # 5. Restore ignored dedup pairs (if present) with home path remapping
+        try:
+            ig_member = tar.getmember(DEDUP_IGNORED_FILENAME)
+            f = tar.extractfile(ig_member)
+            if f:
+                ig_records = json.loads(f.read().decode("utf-8"))
+                if isinstance(ig_records, list) and ig_records:
+                    from .dedup import DedupDB
+
+                    DedupDB().import_ignored_pairs(ig_records, old_home=old_home, new_home=new_home)
         except KeyError:
             pass
 
