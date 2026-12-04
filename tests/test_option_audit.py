@@ -1276,10 +1276,11 @@ class TestToggle:
     def test_toggle_on_to_off(self, tmp_path, monkeypatch):
         _patch_paths(tmp_path, monkeypatch)
         self._mock_systemd(monkeypatch)
+        monkeypatch.setattr("kdam.cli._do_panic_reset", lambda cfg: True)
         from kdam.config import load_config, save_config
 
         cfg = load_config()
-        cfg.state.rotation_enabled = True
+        cfg.state.enabled = True
         save_config(cfg)
         from kdam.cli import cli
 
@@ -1289,10 +1290,11 @@ class TestToggle:
     def test_toggle_off_to_on(self, tmp_path, monkeypatch):
         _patch_paths(tmp_path, monkeypatch)
         self._mock_systemd(monkeypatch)
+        monkeypatch.setattr("kdam.rotator.rotate", lambda *a, **kw: None)
         from kdam.config import load_config, save_config
 
         cfg = load_config()
-        cfg.state.rotation_enabled = False
+        cfg.state.enabled = False
         save_config(cfg)
         from kdam.cli import cli
 

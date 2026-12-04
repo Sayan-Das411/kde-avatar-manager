@@ -11,6 +11,7 @@ from pathlib import Path
 import click
 from rich.console import Console
 
+from . import config as _cfg_mod
 from . import kde, notify, scanner
 from .config import (
     AVATAR_SIZE,
@@ -146,6 +147,15 @@ def _build_timer_directives(config: Config) -> tuple[list[str], str]:
     return lines, desc
 
 
+def _build_timer_body(config: Config) -> str:
+    """Render the full systemd .timer file text for *config*."""
+    directives, _ = _build_timer_directives(config)
+    return (
+        "[Unit]\nDescription=KDE Avatar Auto-Rotator Timer\n\n"
+        "[Timer]\n" + "\n".join(directives) + "\n\n[Install]\nWantedBy=timers.target\n"
+    )
+
+
 def _write_systemd_files(config: Config) -> None:
     SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -165,13 +175,17 @@ def _write_systemd_files(config: Config) -> None:
         f"ExecStart={_kdam_bin()} next --quiet\n"
     )
 
-    directives, _ = _build_timer_directives(config)
-    timer_body = (
-        "[Unit]\nDescription=KDE Avatar Auto-Rotator Timer\n\n"
-        "[Timer]\n" + "\n".join(directives) + "\n\n[Install]\nWantedBy=timers.target\n"
-    )
+    _TIMER_FILE.write_text(_build_timer_body(config))
 
-    _TIMER_FILE.write_text(timer_body)
+
+def _timer_in_sync(config: Config) -> bool:
+    """Return True if _TIMER_FILE on disk matches what *config* would generate."""
+    if not _TIMER_FILE.exists():
+        return False
+    try:
+        return _TIMER_FILE.read_text() == _build_timer_body(config)
+    except OSError:
+        return False
 
 
 def _systemd(*args: str) -> subprocess.CompletedProcess:
@@ -184,6 +198,53 @@ def _systemd(*args: str) -> subprocess.CompletedProcess:
 
 def _timer_active() -> bool:
     return _systemd("is-active", f"{SERVICE_NAME}.timer").returncode == 0
+
+
+def _sync_systemd_from_config(enable_if_missing: bool = False) -> str:
+    """Sync user systemd unit files and timer state with existing config.json.
+
+    Never overwrites config.json. Used on upgrades/reinstalls and backup restore
+    so custom schedules (e.g. 6h) and unit updates are preserved and applied.
+
+    Returns one of:
+      "no_config"            — config.json does not exist (fresh install)
+      "restarted"            — units refreshed and active timer restarted
+      "enabled"              — units written and timer enabled & started
+      "not_installed"        — config enabled, but timer not yet installed
+      "disabled_synced"      — units refreshed (if present) and timer kept disabled
+      "disabled"             — config disabled and no unit files exist
+      "systemd_unavailable"  — units written (if applicable), systemctl --user failed
+    """
+    if not _cfg_mod.CONFIG_FILE.exists():
+        return "no_config"
+
+    config = load_config()
+    units_exist = _TIMER_FILE.exists() or _SERVICE_FILE.exists()
+    was_active = _timer_active()
+
+    if config.state.enabled:
+        if not (enable_if_missing or was_active or units_exist):
+            return "not_installed"
+        _write_systemd_files(config)
+        if _systemd("daemon-reload").returncode != 0:
+            return "systemd_unavailable"
+        if was_active:
+            if _systemd("restart", f"{SERVICE_NAME}.timer").returncode != 0:
+                return "systemd_unavailable"
+            return "restarted"
+        if _systemd("enable", "--now", f"{SERVICE_NAME}.timer").returncode != 0:
+            return "systemd_unavailable"
+        return "enabled"
+
+    if was_active or units_exist:
+        _write_systemd_files(config)
+        if _systemd("daemon-reload").returncode != 0:
+            return "systemd_unavailable"
+        if was_active:
+            _systemd("disable", "--now", f"{SERVICE_NAME}.timer")
+        return "disabled_synced"
+
+    return "disabled"
 
 
 def _ensure_backup() -> None:

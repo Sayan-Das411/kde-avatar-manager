@@ -180,6 +180,9 @@ def config_set(key: str, value: str) -> None:
             secs = int(td.total_seconds())
             if secs >= 3600 and secs % 3600 == 0:
                 config.rotation.interval_hours = secs // 3600
+            if config.rotation.mode != "interval":
+                config.rotation.mode = "interval"
+                console.print("[dim]Switched rotation.mode → interval.[/dim]")
             reload_timer_needed = True
 
         elif field == "interval_hours":
@@ -193,6 +196,9 @@ def config_set(key: str, value: str) -> None:
                 raise SystemExit(1)
             config.rotation.interval_hours = h
             config.rotation.interval = f"{h}h"
+            if config.rotation.mode != "interval":
+                config.rotation.mode = "interval"
+                console.print("[dim]Switched rotation.mode → interval.[/dim]")
             reload_timer_needed = True
 
         elif field == "start_hour":
@@ -228,6 +234,9 @@ def config_set(key: str, value: str) -> None:
                 raise SystemExit(1)
             config.rotation.times = valid_times
             value = ", ".join(valid_times)
+            if config.rotation.mode != "times":
+                config.rotation.mode = "times"
+                console.print("[dim]Switched rotation.mode → times.[/dim]")
             reload_timer_needed = True
 
         elif field == "weekday":
@@ -238,6 +247,9 @@ def config_set(key: str, value: str) -> None:
                 raise SystemExit(1)
             config.rotation.weekday = val_norm
             value = val_norm
+            if config.rotation.mode != "weekly":
+                config.rotation.mode = "weekly"
+                console.print("[dim]Switched rotation.mode → weekly.[/dim]")
             reload_timer_needed = True
 
         elif field == "lru_pool_size":

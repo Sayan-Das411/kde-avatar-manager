@@ -823,3 +823,196 @@ class TestShellCompletion:
         val_items = _complete_config_value(ctx, None, "da")
         val_values = [it.value for it in val_items]
         assert "daily" in val_values
+
+
+# ── Systemd sync, mode auto-switching, and timer drift warning ────────────────
+
+
+class TestSystemdSyncAndConfigFixes:
+    def test_sync_systemd_no_config_returns_no_config(self, tmp_path, monkeypatch):
+        _patch_paths(tmp_path, monkeypatch)
+        import kdam._cli_shared as shared
+
+        assert shared._sync_systemd_from_config(enable_if_missing=True) == "no_config"
+        assert not shared._TIMER_FILE.exists()
+
+    def test_sync_systemd_preserves_6h_and_restarts_active_timer(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        _patch_paths(tmp_path, monkeypatch)
+        import kdam._cli_shared as shared
+        from kdam.config import load_config, save_config
+
+        cfg = load_config()
+        cfg.rotation.mode = "interval"
+        cfg.rotation.interval = "6h"
+        cfg.rotation.interval_hours = 6
+        cfg.state.enabled = True
+        save_config(cfg)
+
+        # Simulate stale OnCalendar=daily unit on disk
+        shared.SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+        shared._TIMER_FILE.write_text("[Timer]\nOnCalendar=daily\n")
+
+        calls: list[tuple[str, ...]] = []
+
+        def fake_systemd(*args):
+            calls.append(args)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(shared, "_systemd", fake_systemd)
+        monkeypatch.setattr(shared, "_timer_active", lambda: True)
+
+        res = shared._sync_systemd_from_config(enable_if_missing=True)
+        assert res == "restarted"
+        timer_text = shared._TIMER_FILE.read_text()
+        assert "OnCalendar=*-*-* 00,06,12,18:00:00" in timer_text
+        assert "OnCalendar=daily" not in timer_text
+        assert ("daemon-reload",) in calls
+        assert ("restart", f"{shared.SERVICE_NAME}.timer") in calls
+
+    def test_sync_systemd_enables_when_missing_and_config_enabled(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        _patch_paths(tmp_path, monkeypatch)
+        import kdam._cli_shared as shared
+        from kdam.config import load_config, save_config
+
+        cfg = load_config()
+        cfg.rotation.mode = "interval"
+        cfg.rotation.interval = "6h"
+        cfg.state.enabled = True
+        save_config(cfg)
+
+        calls: list[tuple[str, ...]] = []
+
+        def fake_systemd(*args):
+            calls.append(args)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(shared, "_systemd", fake_systemd)
+        monkeypatch.setattr(shared, "_timer_active", lambda: False)
+
+        res = shared._sync_systemd_from_config(enable_if_missing=True)
+        assert res == "enabled"
+        assert "OnCalendar=*-*-* 00,06,12,18:00:00" in shared._TIMER_FILE.read_text()
+        assert ("enable", "--now", f"{shared.SERVICE_NAME}.timer") in calls
+
+    def test_sync_systemd_respects_disabled_state(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        _patch_paths(tmp_path, monkeypatch)
+        import kdam._cli_shared as shared
+        from kdam.config import load_config, save_config
+
+        cfg = load_config()
+        cfg.rotation.mode = "interval"
+        cfg.rotation.interval = "6h"
+        cfg.state.enabled = False
+        save_config(cfg)
+
+        shared.SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+        shared._TIMER_FILE.write_text("[Timer]\nOnCalendar=daily\n")
+
+        calls: list[tuple[str, ...]] = []
+
+        def fake_systemd(*args):
+            calls.append(args)
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(shared, "_systemd", fake_systemd)
+        monkeypatch.setattr(shared, "_timer_active", lambda: False)
+
+        res = shared._sync_systemd_from_config(enable_if_missing=True)
+        assert res == "disabled_synced"
+        assert "OnCalendar=*-*-* 00,06,12,18:00:00" in shared._TIMER_FILE.read_text()
+        assert not any("enable" in c or "restart" in c for c in calls)
+
+    def test_config_set_interval_auto_switches_mode_to_interval(self, tmp_path, monkeypatch):
+        _patch_paths(tmp_path, monkeypatch)
+        from kdam.cli import cli
+        from kdam.config import load_config
+
+        assert load_config().rotation.mode == "daily"
+        res = CliRunner().invoke(cli, ["config", "set", "rotation.interval", "6h"])
+        assert res.exit_code == 0, res.output
+        cfg = load_config()
+        assert cfg.rotation.mode == "interval"
+        assert cfg.rotation.interval == "6h"
+        assert cfg.rotation.interval_hours == 6
+
+    def test_config_set_times_and_weekday_auto_switch_mode(self, tmp_path, monkeypatch):
+        _patch_paths(tmp_path, monkeypatch)
+        from kdam.cli import cli
+        from kdam.config import load_config
+
+        res_t = CliRunner().invoke(cli, ["config", "set", "rotation.times", "09:00, 21:00"])
+        assert res_t.exit_code == 0, res_t.output
+        assert load_config().rotation.mode == "times"
+
+        res_w = CliRunner().invoke(cli, ["config", "set", "rotation.weekday", "fri"])
+        assert res_w.exit_code == 0, res_w.output
+        assert load_config().rotation.mode == "weekly"
+
+    def test_backup_restore_syncs_existing_timer(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        _patch_paths(tmp_path, monkeypatch)
+        import kdam._cli_shared as shared
+        from kdam.backup import create_backup
+        from kdam.cli import cli
+        from kdam.config import load_config, save_config
+
+        cfg = load_config()
+        cfg.rotation.mode = "interval"
+        cfg.rotation.interval = "6h"
+        cfg.rotation.interval_hours = 6
+        cfg.state.enabled = True
+        save_config(cfg)
+
+        archive = tmp_path / "bk_6h.tar.gz"
+        create_backup(str(archive), config_only=True)
+
+        # Simulate fresh default config + daily timer on disk
+        cfg_default = load_config()
+        cfg_default.rotation.mode = "daily"
+        cfg_default.rotation.interval = ""
+        cfg_default.rotation.interval_hours = 24
+        save_config(cfg_default)
+
+        shared.SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+        shared._TIMER_FILE.write_text("[Timer]\nOnCalendar=daily\n")
+        monkeypatch.setattr(
+            shared,
+            "_systemd",
+            lambda *a: SimpleNamespace(returncode=0, stdout="", stderr=""),
+        )
+        monkeypatch.setattr(shared, "_timer_active", lambda: True)
+
+        res = CliRunner().invoke(cli, ["backup", "restore", "--force", str(archive)])
+        assert res.exit_code == 0, res.output
+        assert "OnCalendar=*-*-* 00,06,12,18:00:00" in shared._TIMER_FILE.read_text()
+
+    def test_status_warns_when_timer_file_differs_from_config(self, tmp_path, monkeypatch):
+        _patch_paths(tmp_path, monkeypatch)
+        import kdam._cli_shared as shared
+        from kdam.cli import cli
+        from kdam.config import load_config, save_config
+
+        cfg = load_config()
+        cfg.rotation.mode = "interval"
+        cfg.rotation.interval = "6h"
+        save_config(cfg)
+
+        shared.SYSTEMD_USER_DIR.mkdir(parents=True, exist_ok=True)
+        shared._TIMER_FILE.write_text("[Timer]\nOnCalendar=daily\n")
+        monkeypatch.setattr("kdam.cli._timer_active", lambda: True)
+
+        res_drift = CliRunner().invoke(cli, ["status"])
+        assert res_drift.exit_code == 0
+        assert "differs from config.json" in res_drift.output
+
+        shared._write_systemd_files(cfg)
+        res_ok = CliRunner().invoke(cli, ["status"])
+        assert res_ok.exit_code == 0
+        assert "differs from config.json" not in res_ok.output

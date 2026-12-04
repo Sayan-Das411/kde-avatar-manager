@@ -67,6 +67,30 @@ def _patch_paths(tmp: Path, monkeypatch) -> None:
     monkeypatch.setattr(shared_mod, "LOG_FILE", tmp / "logs" / "rotation.log")
     monkeypatch.setattr(shared_mod, "LOGS_DIR", tmp / "logs")
 
+    # Redirect systemd unit paths to tmp/systemd so tests never overwrite
+    # ~/.config/systemd/user/kde-avatar-rotate.{service,timer}.
+    systemd_dir = tmp / "systemd"
+    service_file = systemd_dir / f"{shared_mod.SERVICE_NAME}.service"
+    timer_file = systemd_dir / f"{shared_mod.SERVICE_NAME}.timer"
+    monkeypatch.setattr(shared_mod, "SYSTEMD_USER_DIR", systemd_dir)
+    monkeypatch.setattr(shared_mod, "_SERVICE_FILE", service_file)
+    monkeypatch.setattr(shared_mod, "_TIMER_FILE", timer_file)
+    monkeypatch.setattr(cli_mod, "_SERVICE_FILE", service_file)
+    monkeypatch.setattr(cli_mod, "_TIMER_FILE", timer_file)
+
+    # Default _systemd to a safe no-op returning returncode=1 (inactive/unavailable)
+    # so tests that don't explicitly mock _systemd never invoke real systemctl.
+    from types import SimpleNamespace
+
+    noop_systemd = MagicMock(return_value=SimpleNamespace(returncode=1, stdout="", stderr=""))
+    monkeypatch.setattr(shared_mod, "_systemd", noop_systemd)
+    monkeypatch.setattr(cli_mod, "_systemd", noop_systemd)
+    import kdam.cli_config as cli_cfg_mod
+    import kdam.cli_panic as cli_panic_mod
+
+    monkeypatch.setattr(cli_cfg_mod, "_systemd", noop_systemd)
+    monkeypatch.setattr(cli_panic_mod, "_systemd", noop_systemd)
+
     # Silence desktop notifications — tests must never fire notify-send
     import kdam.notify as notify_mod
 

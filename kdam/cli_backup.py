@@ -8,6 +8,7 @@ import click
 
 from . import backup as backup_mod
 from ._cli_shared import (
+    _sync_systemd_from_config,
     console,
 )
 
@@ -164,6 +165,20 @@ def backup_restore(archive_path: Path, images_dir: str | None, force: bool) -> N
         ok, msg = backup_mod.restore_backup(archive_path, target_images_dir=images_dir)
         if ok:
             console.print(f"[green]✓ {msg}[/green]")
+            sync_result = _sync_systemd_from_config(enable_if_missing=False)
+            if sync_result in ("restarted", "enabled"):
+                console.print("[dim]✓ Systemd timer synced with restored schedule.[/dim]")
+            elif sync_result == "disabled_synced":
+                console.print("[dim]✓ Systemd timer synced (rotation disabled per restored config).[/dim]")
+            elif sync_result == "not_installed":
+                console.print(
+                    "[dim]Run [bold]kdam enable[/bold] to activate the restored rotation timer.[/dim]"
+                )
+            elif sync_result == "systemd_unavailable":
+                console.print(
+                    "[yellow]Restored config, but could not reload systemd timer — "
+                    "run [bold]kdam enable[/bold] to apply the schedule.[/yellow]"
+                )
             console.print(
                 "[dim]Run [bold]kdam status[/bold] or [bold]kdam list[/bold] to check restored state.[/dim]"
             )

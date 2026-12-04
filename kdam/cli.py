@@ -38,6 +38,7 @@ from ._cli_shared import (  # noqa: F401
     _resolve_image_path,
     _systemd,
     _timer_active,
+    _timer_in_sync,
     _write_systemd_files,
     console,
 )
@@ -1354,6 +1355,11 @@ def status() -> None:
 
     _, schedule_desc = _build_timer_directives(config)
     console.print(f"  Schedule  : {schedule_desc}")
+    if (timer_on or _TIMER_FILE.exists()) and not _timer_in_sync(config):
+        console.print(
+            "  [yellow]⚠ Warning : systemd timer on disk differs from config.json — "
+            "run [bold]kdam enable[/bold] to sync.[/yellow]"
+        )
 
     console.print(
         f"  Images    : [green]{active_n} active for rotation[/green] / {len(all_imgs)} total"

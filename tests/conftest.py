@@ -21,6 +21,10 @@ _REAL_IMAGES = _REAL_DATA_DIR / "images.json"
 _REAL_BACKUP = _REAL_DATA_DIR / "backup.png"
 _REAL_PROC = _REAL_DATA_DIR / "processed"
 
+_REAL_SYSTEMD_DIR = Path.home() / ".config" / "systemd" / "user"
+_REAL_SERVICE = _REAL_SYSTEMD_DIR / "kde-avatar-rotate.service"
+_REAL_TIMER = _REAL_SYSTEMD_DIR / "kde-avatar-rotate.timer"
+
 
 @pytest.fixture(scope="session", autouse=True)
 def _guard_live_data(tmp_path_factory):
@@ -38,6 +42,8 @@ def _guard_live_data(tmp_path_factory):
     snap_images = snap / "images.json"
     snap_backup = snap / "backup.png"
     snap_proc = snap / "processed"
+    snap_service = snap / "kde-avatar-rotate.service"
+    snap_timer = snap / "kde-avatar-rotate.timer"
 
     if _REAL_CONFIG.exists():
         shutil.copy2(_REAL_CONFIG, snap_config)
@@ -49,6 +55,10 @@ def _guard_live_data(tmp_path_factory):
         shutil.copy2(_REAL_BACKUP, snap_backup)
     if _REAL_PROC.exists():
         shutil.copytree(_REAL_PROC, snap_proc)
+    if _REAL_SERVICE.exists():
+        shutil.copy2(_REAL_SERVICE, snap_service)
+    if _REAL_TIMER.exists():
+        shutil.copy2(_REAL_TIMER, snap_timer)
 
     yield  # ← tests run here
 
@@ -79,3 +89,13 @@ def _guard_live_data(tmp_path_factory):
         shutil.copytree(snap_proc, _REAL_PROC)
     elif _REAL_PROC.exists():
         shutil.rmtree(_REAL_PROC)
+
+    if snap_service.exists():
+        shutil.copy2(snap_service, _REAL_SERVICE)
+    elif _REAL_SERVICE.exists():
+        _REAL_SERVICE.unlink()
+
+    if snap_timer.exists():
+        shutil.copy2(snap_timer, _REAL_TIMER)
+    elif _REAL_TIMER.exists():
+        _REAL_TIMER.unlink()

@@ -120,11 +120,35 @@ if [[ "$SHELL_NAME" == "bash" && -f "$COMP_FILE" ]]; then
 fi
 
 echo ""
-echo "Quick start:"
-echo "  kdam dirs add ~/Pictures/Avatars"
-echo "  kdam scan"
-echo "  kdam configure-all"
-echo "  kdam panic set ~/Pictures/my-safe-avatar.jpg"
-echo "  kdam enable"
-echo ""
-echo "Done. Run 'kdam help' for the full command reference."
+if [[ -f "$HOME/.kde-avatar-manager/config.json" ]]; then
+  echo "==> Existing configuration detected — preserving settings and syncing systemd timer ..."
+  SYNC_STATUS="$("$VENV_DIR/bin/python" -c 'from kdam._cli_shared import _sync_systemd_from_config; print(_sync_systemd_from_config(enable_if_missing=True))' 2>/dev/null || echo "systemd_unavailable")"
+  case "$SYNC_STATUS" in
+    restarted)
+      echo "==> Systemd timer refreshed and restarted with your existing schedule."
+      ;;
+    enabled)
+      echo "==> Systemd timer installed and started with your existing schedule."
+      ;;
+    disabled_synced)
+      echo "==> Systemd unit files refreshed (rotation remains disabled per config.json)."
+      ;;
+    disabled)
+      echo "==> Existing config preserved (rotation remains disabled per config.json)."
+      ;;
+    systemd_unavailable)
+      echo "  Note: Could not reach user systemd session; run 'kdam enable' in a desktop session to sync the timer."
+      ;;
+  esac
+  echo ""
+  echo "Done. Run 'kdam status' to verify your schedule or 'kdam help' for all commands."
+else
+  echo "Quick start:"
+  echo "  kdam dirs add ~/Pictures/Avatars"
+  echo "  kdam scan"
+  echo "  kdam configure-all"
+  echo "  kdam panic set ~/Pictures/my-safe-avatar.jpg"
+  echo "  kdam enable"
+  echo ""
+  echo "Done. Run 'kdam help' for the full command reference."
+fi
