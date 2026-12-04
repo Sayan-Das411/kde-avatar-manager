@@ -624,13 +624,13 @@ def dedup_ignored() -> None:
         console.print("[dim]No ignored pairs.[/dim]")
         return
 
-    t = Table(show_header=True, header_style="bold cyan", border_style="dim")
+    t = Table(show_header=True, header_style="bold cyan", border_style="dim", show_lines=True)
     t.add_column("#", width=4, justify="right")
-    t.add_column("Image A", overflow="fold")
-    t.add_column("Image B", overflow="fold")
+    t.add_column("Ignored Pair", ratio=1, overflow="fold")
     t.add_column("Ignored At", width=19)
     for idx, (a, b, ts) in enumerate(pairs, 1):
-        t.add_row(str(idx), a, b, ts[:19].replace("T", " "))
+        pair_text = f"[bold]{Path(a).name}[/bold] ↔ [bold]{Path(b).name}[/bold]\n[dim]{a}\n{b}[/dim]"
+        t.add_row(str(idx), pair_text, ts[:19].replace("T", " "))
     console.print(t)
 
 

@@ -313,9 +313,10 @@ class TestDedupTargetsDepthAndCLI:
         assert runner.invoke(cli, ["dedup", str(a), str(b)]).exit_code == 0
         assert runner.invoke(cli, ["dedup", "ignore", str(a), str(b)]).exit_code == 0
 
-        r_ignored = runner.invoke(cli, ["dedup", "ignored"])
+        r_ignored = runner.invoke(cli, ["dedup", "ignored"], env={"COLUMNS": "65"})
         assert r_ignored.exit_code == 0
         assert "a.png" in r_ignored.output
+        assert "b.png" in r_ignored.output
 
         r_stats = runner.invoke(cli, ["dedup", "stats"])
         assert r_stats.exit_code == 0
