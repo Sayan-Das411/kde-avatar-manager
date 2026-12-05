@@ -35,7 +35,7 @@ import sys
 from pathlib import Path
 
 from PIL import Image
-from PyQt5.QtCore import QPoint, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
     QFont,
@@ -406,7 +406,7 @@ def _pil_to_pixmap(pil_img: Image.Image) -> QPixmap:
 
 
 class CirclePreview(QWidget):
-    """Live circular avatar preview — throttled to <=30 fps so it never blocks drag."""
+    """Live circular avatar preview backed by a cached QPixmap for 60+ fps drag."""
 
     def __init__(
         self,
@@ -420,45 +420,30 @@ class CirclePreview(QWidget):
         self._fast_src = fast_src
         self._fast_scale = fast_scale
         self._palette = dict(palette or EDITOR_THEMES["obsidian"])
-        self._pixmap: QPixmap | None = None
+        self._src_pm: QPixmap = _pil_to_pixmap(fast_src)
+        iw, ih = fast_src.size
+        self._src_rect: QRect = QRect(0, 0, iw, ih)
         # Add 6px outer margin so the accent halo ring renders cleanly without clipping
         self._pad = 6
         self.setFixedSize(size + self._pad * 2, size + self._pad * 2)
-
-        self._pending: dict | None = None
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.setInterval(33)
-        self._timer.timeout.connect(self._flush)
 
     def set_palette(self, palette: dict[str, str]) -> None:
         self._palette = dict(palette)
         self.update()
 
     def update_crop(self, crop: dict) -> None:
-        """Queue a preview redraw for the given crop (original image coords)."""
-        self._pending = crop
-        if not self._timer.isActive():
-            self._flush()
-
-    def _flush(self) -> None:
-        if self._pending is None:
-            return
-        crop = self._pending
-        self._pending = None
-
-        x = int(crop["x"] * self._fast_scale)
-        y = int(crop["y"] * self._fast_scale)
-        s = max(1, int(crop["size"] * self._fast_scale))
+        """Update circular preview region directly from cached QPixmap (zero PIL work)."""
+        x = round(crop["x"] * self._fast_scale)
+        y = round(crop["y"] * self._fast_scale)
+        s = max(1, round(crop["size"] * self._fast_scale))
         iw, ih = self._fast_src.size
         x = max(0, min(x, iw - 1))
         y = max(0, min(y, ih - 1))
         s = max(1, min(s, iw - x, ih - y))
-
-        side = self.width() - self._pad * 2
-        cropped = self._fast_src.crop((x, y, x + s, y + s)).resize((side, side), Image.BILINEAR)
-        self._pixmap = _pil_to_pixmap(cropped)
-        self.update()
+        new_rect = QRect(x, y, s, s)
+        if new_rect != self._src_rect:
+            self._src_rect = new_rect
+            self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -478,11 +463,11 @@ class CirclePreview(QWidget):
         p.setBrush(Qt.NoBrush)
         p.drawEllipse(pad - 2, pad - 2, s + 4, s + 4)
 
-        if self._pixmap:
+        if not self._src_pm.isNull():
             clip = QPainterPath()
             clip.addEllipse(pad, pad, s, s)
             p.setClipPath(clip)
-            p.drawPixmap(pad, pad, self._pixmap)
+            p.drawPixmap(QRect(pad, pad, s, s), self._src_pm, self._src_rect)
             p.setClipping(False)
         else:
             p.setBrush(QColor(self._palette["panel_bg"]))
@@ -902,9 +887,20 @@ class ImageCropWidget(QWidget):
         # Drag state: None | 'move' | 'tl' | 'tr' | 'bl' | 'br'
         self._drag_mode: str | None = None
         self._hover_zone: str | None = None
+        self._cursor_zone: str | None = "__unset__"
         self._drag_origin: QPoint = QPoint()
         self._drag_start: tuple[int, int, int] = (self.crop_x, self.crop_y, self.crop_size)
+        self._vis_crop: tuple[float, float, float] | None = None
 
+        # Cached scaled display pixmap (rebuilt only on size/DPR change, never during drag)
+        self._scaled_pm: QPixmap | None = None
+        self._scaled_key: tuple[int, int, float] | None = None
+
+        self._pill_font = QFont()
+        self._pill_font.setPointSize(9)
+        self._pill_font.setBold(True)
+
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -970,37 +966,81 @@ class ImageCropWidget(QWidget):
 
     # ── Paint — PIL-free ──────────────────────────────────────────────────────
 
-    def paintEvent(self, _event) -> None:  # noqa: N802
+    def _get_scaled_pixmap(self, dw: int, dh: int) -> QPixmap:
+        dpr = float(self.devicePixelRatioF()) if hasattr(self, "devicePixelRatioF") else 1.0
+        key = (dw, dh, dpr)
+        if self._scaled_pm is None or self._scaled_key != key:
+            tw = max(1, round(dw * dpr))
+            th = max(1, round(dh * dpr))
+            pm = self._display_pm.scaled(tw, th, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            if dpr != 1.0:
+                pm.setDevicePixelRatio(dpr)
+            self._scaled_pm = pm
+            self._scaled_key = key
+        return self._scaled_pm
+
+    def _crop_dirty_rect(self, vx: float, vy: float, vs: float) -> QRect:
+        """Bounding widget rect covering crop square, handles, and dimension pill."""
+        _, _, scale, ox, oy = self._display_params()
+        cx = round(ox + vx * scale)
+        cy = round(oy + vy * scale)
+        cs = max(2, round(vs * scale))
+        return QRect(cx - 28, cy - 24, cs + 56, cs + 76).intersected(self.rect())
+
+    def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
 
         dw, dh, scale, ox, oy = self._display_params()
-
         pal = self._palette
-        # Subtle backdrop behind transparent regions
+
+        # Fill widget backdrop directly (WA_OpaquePaintEvent skips parent QSS repaint)
+        dirty = event.rect() if event is not None else self.rect()
+        canvas_bg = _mix_hex(pal["panel_bg"], pal["window_bg"], 0.45)
+        p.fillRect(dirty, QColor(canvas_bg))
+
+        # Image region backdrop + pre-cached 1:1 display pixmap
         img_rect = QRect(ox, oy, dw, dh)
-        p.fillRect(img_rect, QColor(pal["panel_bg"]))
+        p.fillRect(img_rect.intersected(dirty), QColor(pal["panel_bg"]))
+        p.drawPixmap(ox, oy, self._get_scaled_pixmap(dw, dh))
 
-        # Pre-cached display pixmap
-        scaled = self._display_pm.scaled(dw, dh, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        p.drawPixmap(ox, oy, scaled)
+        # Crop square in subpixel widget coords
+        vx, vy, vs = (
+            self._vis_crop
+            if self._vis_crop is not None
+            else (
+                float(self.crop_x),
+                float(self.crop_y),
+                float(self.crop_size),
+            )
+        )
+        cx_f = ox + vx * scale
+        cy_f = oy + vy * scale
+        cs_f = max(2.0, vs * scale)
+        cx, cy = round(cx_f), round(cy_f)
+        cs = max(2, round(cs_f))
 
-        # Crop square in widget coords
-        cx, cy = self._img_to_w(self.crop_x, self.crop_y)
-        cs = max(2, int(self.crop_size * scale))
+        # Outer dim scrim around crop square using 4 fast rects (no CSG boolean ops)
+        scrim_col = _qcolor_with_alpha(pal["scrim"], 175)
+        rx1 = max(float(ox), min(cx_f, float(ox + dw)))
+        ry1 = max(float(oy), min(cy_f, float(oy + dh)))
+        rx2 = max(rx1, min(cx_f + cs_f, float(ox + dw)))
+        ry2 = max(ry1, min(cy_f + cs_f, float(oy + dh)))
+        if ry1 > oy:
+            p.fillRect(QRectF(float(ox), float(oy), float(dw), ry1 - oy), scrim_col)
+        if ry2 < oy + dh:
+            p.fillRect(QRectF(float(ox), ry2, float(dw), (oy + dh) - ry2), scrim_col)
+        if rx1 > ox and ry2 > ry1:
+            p.fillRect(QRectF(float(ox), ry1, rx1 - ox, ry2 - ry1), scrim_col)
+        if rx2 < ox + dw and ry2 > ry1:
+            p.fillRect(QRectF(rx2, ry1, (ox + dw) - rx2, ry2 - ry1), scrim_col)
 
-        # Outer dim scrim around crop square
-        outer = QPainterPath()
-        outer.addRect(float(ox), float(oy), float(dw), float(dh))
-        inner_sq = QPainterPath()
-        inner_sq.addRect(float(cx), float(cy), float(cs), float(cs))
-        p.fillPath(outer.subtracted(inner_sq), _qcolor_with_alpha(pal["scrim"], 175))
-
-        # Subtle corner mask between crop square and KDE's inscribed circle
-        inner_circle = QPainterPath()
-        inner_circle.addEllipse(float(cx), float(cy), float(cs), float(cs))
-        p.fillPath(inner_sq.subtracted(inner_circle), _qcolor_with_alpha(pal["scrim"], 72))
+        # Subtle corner mask between crop square and KDE's inscribed circle (OddEvenFill)
+        corner_mask = QPainterPath()
+        corner_mask.setFillRule(Qt.OddEvenFill)
+        corner_mask.addRect(QRectF(cx_f, cy_f, cs_f, cs_f))
+        corner_mask.addEllipse(QRectF(cx_f, cy_f, cs_f, cs_f))
+        p.fillPath(corner_mask, _qcolor_with_alpha(pal["scrim"], 72))
 
         # Dashed circular avatar guide inside the square
         circle_pen = QPen(
@@ -1010,21 +1050,21 @@ class ImageCropWidget(QWidget):
         )
         p.setPen(circle_pen)
         p.setBrush(Qt.NoBrush)
-        p.drawEllipse(cx, cy, cs, cs)
+        p.drawEllipse(QRectF(cx_f, cy_f, cs_f, cs_f))
 
         # Rule-of-thirds gridlines
-        third = cs / 3.0
+        third = cs_f / 3.0
         p.setPen(QPen(_qcolor_with_alpha(pal["gridlines"], 64 if self._drag_mode else 38), 1))
         for i in (1, 2):
-            p.drawLine(int(cx + third * i), cy, int(cx + third * i), cy + cs)
-            p.drawLine(cx, int(cy + third * i), cx + cs, int(cy + third * i))
+            p.drawLine(QPointF(cx_f + third * i, cy_f), QPointF(cx_f + third * i, cy_f + cs_f))
+            p.drawLine(QPointF(cx_f, cy_f + third * i), QPointF(cx_f + cs_f, cy_f + third * i))
 
         # Subtle center crosshair while dragging or resizing
         if self._drag_mode is not None:
-            mx, my = cx + cs // 2, cy + cs // 2
+            mx, my = cx_f + cs_f * 0.5, cy_f + cs_f * 0.5
             p.setPen(QPen(_qcolor_with_alpha(pal["circle_guide"], 190), 1.5))
-            p.drawLine(mx - 6, my, mx + 6, my)
-            p.drawLine(mx, my - 6, mx, my + 6)
+            p.drawLine(round(mx - 6), round(my), round(mx + 6), round(my))
+            p.drawLine(round(mx), round(my - 6), round(mx), round(my + 6))
 
         # Crop square border
         border_col = (
@@ -1032,7 +1072,7 @@ class ImageCropWidget(QWidget):
         )
         p.setPen(QPen(border_col, 1.5))
         p.setBrush(Qt.NoBrush)
-        p.drawRect(cx, cy, cs, cs)
+        p.drawRect(QRectF(cx_f, cy_f, cs_f, cs_f))
 
         # Crisp L-shaped corner handles on all 4 corners
         arm = min(HANDLE_ARM, max(6, cs // 5))
@@ -1050,10 +1090,7 @@ class ImageCropWidget(QWidget):
 
         # Floating dimension pill below (or inside bottom of) crop box
         label_txt = f"{self.crop_size} × {self.crop_size} px"
-        pill_font = QFont()
-        pill_font.setPointSize(9)
-        pill_font.setBold(True)
-        p.setFont(pill_font)
+        p.setFont(self._pill_font)
         fm = p.fontMetrics()
         tw = fm.horizontalAdvance(label_txt) + 16
         th = fm.height() + 8
@@ -1103,23 +1140,26 @@ class ImageCropWidget(QWidget):
             self._drag_mode = zone
             self._drag_origin = pos
             self._drag_start = (self.crop_x, self.crop_y, self.crop_size)
-            self.update()
+            self._vis_crop = (float(self.crop_x), float(self.crop_y), float(self.crop_size))
+            self.update(self._crop_dirty_rect(*self._vis_crop))
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         pos = event.pos()
         zone = self._drag_mode or self._hit_zone(pos.x(), pos.y())
         if zone != self._hover_zone and self._drag_mode is None:
             self._hover_zone = zone
-            self.update()
+            self.update(self._crop_dirty_rect(self.crop_x, self.crop_y, self.crop_size))
 
-        if zone in ("tl", "br"):
-            self.setCursor(Qt.SizeFDiagCursor)
-        elif zone in ("tr", "bl"):
-            self.setCursor(Qt.SizeBDiagCursor)
-        elif zone == "move":
-            self.setCursor(Qt.SizeAllCursor)
-        else:
-            self.setCursor(Qt.ArrowCursor)
+        if zone != self._cursor_zone:
+            self._cursor_zone = zone
+            if zone in ("tl", "br"):
+                self.setCursor(Qt.SizeFDiagCursor)
+            elif zone in ("tr", "bl"):
+                self.setCursor(Qt.SizeBDiagCursor)
+            elif zone == "move":
+                self.setCursor(Qt.SizeAllCursor)
+            else:
+                self.setCursor(Qt.ArrowCursor)
 
         if self._drag_mode is None:
             return
@@ -1129,20 +1169,31 @@ class ImageCropWidget(QWidget):
         dy = (pos.y() - self._drag_origin.y()) / scale
         sx, sy, ss = self._drag_start
         min_px = min(MIN_CROP_PX, self.iw, self.ih)
+        prev_state = (self.crop_x, self.crop_y, self.crop_size)
+        prev_vis = self._vis_crop or (float(self.crop_x), float(self.crop_y), float(self.crop_size))
 
         if self._drag_mode == "move":
-            self.crop_x = int(sx + dx)
-            self.crop_y = int(sy + dy)
+            max_x = float(max(0, self.iw - ss))
+            max_y = float(max(0, self.ih - ss))
+            vx = max(0.0, min(sx + dx, max_x))
+            vy = max(0.0, min(sy + dy, max_y))
+            self._vis_crop = (vx, vy, float(ss))
+            self.crop_x = round(vx)
+            self.crop_y = round(vy)
         elif self._drag_mode == "br":
             delta = _corner_delta(dx, dy)
             max_s = min(self.iw - sx, self.ih - sy)
+            vs = max(float(min_px), min(ss + delta, float(max_s)))
+            self._vis_crop = (float(sx), float(sy), vs)
             self.crop_x, self.crop_y = sx, sy
-            self.crop_size = max(min_px, min(int(ss + delta), max_s))
+            self.crop_size = round(vs)
         elif self._drag_mode == "tl":
             delta = _corner_delta(-dx, -dy)
             rx, by = sx + ss, sy + ss
             max_s = min(rx, by)
-            new_s = max(min_px, min(int(ss + delta), max_s))
+            vs = max(float(min_px), min(ss + delta, float(max_s)))
+            self._vis_crop = (rx - vs, by - vs, vs)
+            new_s = round(vs)
             self.crop_size = new_s
             self.crop_x = rx - new_s
             self.crop_y = by - new_s
@@ -1150,7 +1201,9 @@ class ImageCropWidget(QWidget):
             delta = _corner_delta(dx, -dy)
             by = sy + ss
             max_s = min(self.iw - sx, by)
-            new_s = max(min_px, min(int(ss + delta), max_s))
+            vs = max(float(min_px), min(ss + delta, float(max_s)))
+            self._vis_crop = (float(sx), by - vs, vs)
+            new_s = round(vs)
             self.crop_size = new_s
             self.crop_x = sx
             self.crop_y = by - new_s
@@ -1158,19 +1211,31 @@ class ImageCropWidget(QWidget):
             delta = _corner_delta(-dx, dy)
             rx = sx + ss
             max_s = min(rx, self.ih - sy)
-            new_s = max(min_px, min(int(ss + delta), max_s))
+            vs = max(float(min_px), min(ss + delta, float(max_s)))
+            self._vis_crop = (rx - vs, float(sy), vs)
+            new_s = round(vs)
             self.crop_size = new_s
             self.crop_x = rx - new_s
             self.crop_y = sy
 
         self._clamp()
-        self.update()
-        self.crop_changed.emit(self.crop_x, self.crop_y, self.crop_size)
+        dirty = self._crop_dirty_rect(*prev_vis).united(
+            self._crop_dirty_rect(*(self._vis_crop or (self.crop_x, self.crop_y, self.crop_size)))
+        )
+        self.update(dirty)
+        new_state = (self.crop_x, self.crop_y, self.crop_size)
+        if new_state != prev_state:
+            self.crop_changed.emit(*new_state)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton and self._drag_mode is not None:
+            old_vis = self._vis_crop
             self._drag_mode = None
-            self.update()
+            self._vis_crop = None
+            dirty = self._crop_dirty_rect(self.crop_x, self.crop_y, self.crop_size)
+            if old_vis is not None:
+                dirty = dirty.united(self._crop_dirty_rect(*old_vis))
+            self.update(dirty)
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         step = max(4, self.crop_size // 20)
@@ -1624,6 +1689,7 @@ class CropEditorWindow(QMainWindow):
         self.coord_label = QLabel()
         self.coord_label.setObjectName("coordPill")
         self.coord_label.setAlignment(Qt.AlignCenter)
+        self.coord_label.setFixedHeight(28)
         pc.addWidget(self.coord_label)
         sb.addWidget(preview_card)
 
