@@ -18,6 +18,7 @@ from ._cli_shared import (
     load_config,
     save_config,
 )
+from .config import EDITOR_THEMES, normalize_hex_color
 
 
 @click.group(name="config")
@@ -64,6 +65,9 @@ def config_cmd() -> None:
       rotation.times           Comma-separated HH:MM list: '08:30, 14:00, 21:15'
       rotation.weekday         Weekday for weekly mode: mon | tue | wed | thu | fri | sat | sun
       rotation.lru_pool_size   'default' (dynamic 10-50, 15%) or custom integer K >= 1
+      editor.theme             obsidian | midnight | amethyst | emerald | amber | daylight
+      editor.color.<part>      #RRGGBB hex override (or 'reset') for any editor component
+      editor.colors            'reset' to clear all custom editor color overrides
 
     \b
     SUB-COMMANDS:
@@ -81,6 +85,8 @@ def config_cmd() -> None:
       kdam config set rotation.order lru
       kdam config set rotation.lru_pool_size default
       kdam config set rotation.order deck
+      kdam config set editor.theme amethyst
+      kdam config set editor.color.accent "#ff6b6b"
       kdam config show
     """
 
@@ -114,6 +120,9 @@ def config_set(key: str, value: str) -> None:
     rotation.times             HH:MM list (e.g. "08:30, 14:00, 21:15")
     rotation.weekday           mon | tue | wed | thu | fri | sat | sun
     rotation.lru_pool_size     default | integer ≥ 1 (for lru mode)
+    editor.theme               obsidian | midnight | amethyst | emerald | amber | daylight
+    editor.color.<component>   #RRGGBB hex color (or 'reset') for any editor part
+    editor.colors              reset (clear all custom editor color overrides)
 
     \b
     If the systemd timer is active, schedule changes take effect immediately
@@ -132,6 +141,9 @@ def config_set(key: str, value: str) -> None:
       kdam config set rotation.order lru
       kdam config set rotation.lru_pool_size default
       kdam config set rotation.order deck
+      kdam config set editor.theme daylight
+      kdam config set editor.color.crop_border "#00ffcc"
+      kdam config set editor.colors reset
     """
     config = load_config()
     section, _, field = key.partition(".")
@@ -296,6 +308,39 @@ def config_set(key: str, value: str) -> None:
             _systemd("daemon-reload")
             _systemd("restart", f"{SERVICE_NAME}.timer")
             console.print("[dim]Timer reloaded with new schedule.[/dim]")
+
+    elif section == "editor":
+        valid_parts = tuple(EDITOR_THEMES["obsidian"].keys())
+        if field == "theme":
+            theme_norm = value.strip().lower()
+            if theme_norm not in EDITOR_THEMES:
+                opts = " | ".join(EDITOR_THEMES.keys())
+                console.print(f"[red]editor.theme must be one of: {opts}[/red]")
+                raise SystemExit(1)
+            config.editor.theme = theme_norm
+        elif field == "colors":
+            if value.strip().lower() != "reset":
+                console.print("[red]editor.colors only supports 'reset' (to clear custom overrides).[/red]")
+                raise SystemExit(1)
+            config.editor.colors.clear()
+        elif field.startswith("color."):
+            comp = field.split(".", 1)[1].strip()
+            if comp not in valid_parts:
+                console.print(f"[red]Unknown editor component: {comp!r}[/red]")
+                console.print(f"[dim]Valid parts: {' | '.join(valid_parts)}[/dim]")
+                raise SystemExit(1)
+            if value.strip().lower() == "reset":
+                config.editor.colors.pop(comp, None)
+            else:
+                norm_col = normalize_hex_color(value)
+                if norm_col is None:
+                    console.print("[red]Color must be a hex value like #3daee9 or 'reset'.[/red]")
+                    raise SystemExit(1)
+                config.editor.colors[comp] = norm_col
+        else:
+            console.print(f"[red]Unknown key: {key}[/red]")
+            console.print("[dim]Valid keys: editor.theme | editor.colors | editor.color.<part>[/dim]")
+            raise SystemExit(1)
 
     else:
         console.print(f"[red]Unknown section: {section!r} — key must be in 'section.field' format.[/red]")

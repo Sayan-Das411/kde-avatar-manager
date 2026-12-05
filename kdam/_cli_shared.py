@@ -572,6 +572,23 @@ _CONFIG_KEYS = [
     "rotation.times",
     "rotation.weekday",
     "rotation.lru_pool_size",
+    "editor.theme",
+    "editor.colors",
+    "editor.color.accent",
+    "editor.color.accent_secondary",
+    "editor.color.window_bg",
+    "editor.color.card_bg",
+    "editor.color.panel_bg",
+    "editor.color.button_bg",
+    "editor.color.border",
+    "editor.color.text_primary",
+    "editor.color.text_muted",
+    "editor.color.danger",
+    "editor.color.crop_border",
+    "editor.color.crop_handles",
+    "editor.color.circle_guide",
+    "editor.color.scrim",
+    "editor.color.gridlines",
 ]
 
 
@@ -602,4 +619,10 @@ def _complete_config_value(ctx, param, incomplete):
         choices = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
     elif key == "rotation.lru_pool_size":
         choices = ["default", "5", "10", "15", "20", "50"]
+    elif key == "editor.theme":
+        from .config import EDITOR_THEMES
+
+        choices = list(EDITOR_THEMES.keys())
+    elif key == "editor.colors" or key.startswith("editor.color."):
+        choices = ["reset", "#3daee9", "#6384ff", "#ffffff", "#0f1116"]
     return [CompletionItem(c) for c in choices if c.lower().startswith(incomplete.lower())]

@@ -8,6 +8,7 @@ install.sh from the new location to refresh the binary in ~/.local/bin/kdam.
 import contextlib
 import fcntl
 import json
+import re
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -145,6 +146,175 @@ class RotationConfig:
         )
 
 
+# ── Crop editor themes ────────────────────────────────────────────────────────
+
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+
+EDITOR_COLOR_KEYS: tuple[tuple[str, str, str], ...] = (
+    ("window_bg", "Window Background", "Surfaces & Chrome"),
+    ("card_bg", "Sidebar & Header Card", "Surfaces & Chrome"),
+    ("panel_bg", "Inner Cards & Canvas", "Surfaces & Chrome"),
+    ("button_bg", "Secondary Buttons", "Surfaces & Chrome"),
+    ("border", "Borders & Dividers", "Surfaces & Chrome"),
+    ("accent", "Primary Accent", "Accents & Text"),
+    ("accent_secondary", "Secondary Accent", "Accents & Text"),
+    ("text_primary", "Primary Text", "Accents & Text"),
+    ("text_muted", "Labels & Hint Text", "Accents & Text"),
+    ("danger", "Quit / Danger Accent", "Accents & Text"),
+    ("crop_border", "Crop Frame Border", "Crop Overlays"),
+    ("crop_handles", "Corner Handles", "Crop Overlays"),
+    ("circle_guide", "Circular Avatar Guide", "Crop Overlays"),
+    ("scrim", "Outer Dim Scrim", "Crop Overlays"),
+    ("gridlines", "Rule-of-Thirds Grid", "Crop Overlays"),
+)
+
+EDITOR_THEMES: dict[str, dict[str, str]] = {
+    "obsidian": {
+        "window_bg": "#0f1116",
+        "card_bg": "#161922",
+        "panel_bg": "#1c202b",
+        "button_bg": "#212633",
+        "border": "#242936",
+        "accent": "#3daee9",
+        "accent_secondary": "#6384ff",
+        "text_primary": "#f3f6fc",
+        "text_muted": "#8f9bb3",
+        "danger": "#e58e8e",
+        "crop_border": "#f0f4fc",
+        "crop_handles": "#ffffff",
+        "circle_guide": "#5cc8ff",
+        "scrim": "#07090d",
+        "gridlines": "#ffffff",
+    },
+    "midnight": {
+        "window_bg": "#06080d",
+        "card_bg": "#0c1018",
+        "panel_bg": "#121723",
+        "button_bg": "#171e2d",
+        "border": "#1f293d",
+        "accent": "#0ea5e9",
+        "accent_secondary": "#8b5cf6",
+        "text_primary": "#f8fafc",
+        "text_muted": "#94a3b8",
+        "danger": "#f87171",
+        "crop_border": "#e2e8f0",
+        "crop_handles": "#ffffff",
+        "circle_guide": "#38bdf8",
+        "scrim": "#030509",
+        "gridlines": "#e2e8f0",
+    },
+    "amethyst": {
+        "window_bg": "#120e18",
+        "card_bg": "#1a1424",
+        "panel_bg": "#231b30",
+        "button_bg": "#2b213a",
+        "border": "#36294a",
+        "accent": "#c084fc",
+        "accent_secondary": "#f472b6",
+        "text_primary": "#faf5ff",
+        "text_muted": "#b4a3cb",
+        "danger": "#fb7185",
+        "crop_border": "#f3e8ff",
+        "crop_handles": "#ffffff",
+        "circle_guide": "#e879f9",
+        "scrim": "#09060e",
+        "gridlines": "#f5d0fe",
+    },
+    "emerald": {
+        "window_bg": "#0b1210",
+        "card_bg": "#111c19",
+        "panel_bg": "#162621",
+        "button_bg": "#1c302a",
+        "border": "#243d36",
+        "accent": "#10b981",
+        "accent_secondary": "#06b6d4",
+        "text_primary": "#ecfdf5",
+        "text_muted": "#88a99e",
+        "danger": "#f87171",
+        "crop_border": "#d1fae5",
+        "crop_handles": "#ffffff",
+        "circle_guide": "#34d399",
+        "scrim": "#050908",
+        "gridlines": "#d1fae5",
+    },
+    "amber": {
+        "window_bg": "#14100d",
+        "card_bg": "#1e1813",
+        "panel_bg": "#272019",
+        "button_bg": "#322820",
+        "border": "#413328",
+        "accent": "#f59e0b",
+        "accent_secondary": "#f97316",
+        "text_primary": "#fffbeb",
+        "text_muted": "#b8a391",
+        "danger": "#fb7185",
+        "crop_border": "#fef3c7",
+        "crop_handles": "#ffffff",
+        "circle_guide": "#fbbf24",
+        "scrim": "#0a0705",
+        "gridlines": "#fde68a",
+    },
+    "daylight": {
+        "window_bg": "#e8edf4",
+        "card_bg": "#ffffff",
+        "panel_bg": "#f3f6fb",
+        "button_bg": "#e4eaf4",
+        "border": "#cfd9e8",
+        "accent": "#2563eb",
+        "accent_secondary": "#0284c7",
+        "text_primary": "#0f172a",
+        "text_muted": "#475569",
+        "danger": "#dc2626",
+        "crop_border": "#0f172a",
+        "crop_handles": "#2563eb",
+        "circle_guide": "#0284c7",
+        "scrim": "#0f172a",
+        "gridlines": "#ffffff",
+    },
+}
+
+EDITOR_THEME_LABELS: dict[str, str] = {
+    "obsidian": "Obsidian",
+    "midnight": "Midnight",
+    "amethyst": "Amethyst",
+    "emerald": "Emerald",
+    "amber": "Amber",
+    "daylight": "Daylight",
+}
+
+
+def normalize_hex_color(value: str) -> str | None:
+    """Validate and normalize #RGB / #RRGGBB to lowercase #rrggbb, or None."""
+    s = value.strip()
+    if not _HEX_COLOR_RE.match(s):
+        return None
+    if len(s) == 4:
+        return "#" + "".join(ch * 2 for ch in s[1:]).lower()
+    return s.lower()
+
+
+@dataclass
+class EditorConfig:
+    """Visual theme preset and per-component hex color overrides for crop editor."""
+
+    theme: str = "obsidian"
+    colors: dict[str, str] = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {"theme": self.theme, "colors": dict(self.colors)}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "EditorConfig":
+        raw_theme = str(d.get("theme", "obsidian")).strip().lower() or "obsidian"
+        raw_colors = d.get("colors", {})
+        colors: dict[str, str] = {}
+        if isinstance(raw_colors, dict):
+            for k, v in raw_colors.items():
+                if isinstance(k, str) and isinstance(v, str) and v.strip():
+                    colors[k.strip()] = v.strip()
+        return cls(theme=raw_theme, colors=colors)
+
+
 @dataclass
 class State:
     enabled: bool = True
@@ -177,6 +347,7 @@ class Config:
     directories: list[Directory] = field(default_factory=list)
     panic: PanicConfig = field(default_factory=PanicConfig)
     state: State = field(default_factory=State)
+    editor: EditorConfig = field(default_factory=EditorConfig)
 
     def to_dict(self) -> dict:
         return {
@@ -184,6 +355,7 @@ class Config:
             "directories": [d.to_dict() for d in self.directories],
             "panic": self.panic.to_dict(),
             "state": self.state.to_dict(),
+            "editor": self.editor.to_dict(),
         }
 
     @classmethod
@@ -193,6 +365,7 @@ class Config:
             directories=[Directory.from_dict(x) for x in d.get("directories", [])],
             panic=PanicConfig.from_dict(d.get("panic", {})),
             state=State.from_dict(d.get("state", {})),
+            editor=EditorConfig.from_dict(d.get("editor", {})),
         )
 
 

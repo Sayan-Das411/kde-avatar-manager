@@ -49,15 +49,26 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtWidgets import (
     QApplication,
+    QColorDialog,
+    QDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
+)
+
+from .config import (
+    EDITOR_COLOR_KEYS,
+    EDITOR_THEME_LABELS,
+    EDITOR_THEMES,
+    normalize_hex_color,
 )
 
 PREVIEW_SIZE = 152  # px — circular preview diameter
@@ -68,120 +79,275 @@ MIN_CROP_PX = 32  # minimum crop size in image pixels
 _MAX_DISPLAY_PX = 1800
 _MAX_PREVIEW_SRC_PX = 800
 
-_STUDIO_QSS = """
-QMainWindow {
-    background-color: #0f1116;
-    color: #e6eaf2;
-}
-QWidget#rootContainer {
-    background-color: #0f1116;
-}
-QFrame#headerBar {
-    background-color: #161922;
-    border: 1px solid #242936;
+
+def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
+    norm = normalize_hex_color(hex_color) or "#000000"
+    return int(norm[1:3], 16), int(norm[3:5], 16), int(norm[5:7], 16)
+
+
+def _mix_hex(c1: str, c2: str, ratio: float) -> str:
+    t = max(0.0, min(1.0, ratio))
+    r1, g1, b1 = _hex_to_rgb(c1)
+    r2, g2, b2 = _hex_to_rgb(c2)
+    return f"#{round(r1 + (r2 - r1) * t):02x}{round(g1 + (g2 - g1) * t):02x}{round(b1 + (b2 - b1) * t):02x}"
+
+
+def _is_light_hex(hex_color: str) -> bool:
+    r, g, b = _hex_to_rgb(hex_color)
+    return (0.299 * r + 0.587 * g + 0.114 * b) > 145.0
+
+
+def _qcolor_with_alpha(hex_color: str, alpha: int) -> QColor:
+    r, g, b = _hex_to_rgb(hex_color)
+    return QColor(r, g, b, max(0, min(255, alpha)))
+
+
+def resolve_editor_palette(
+    theme: str = "obsidian",
+    overrides: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a full component color map for a preset theme plus valid overrides."""
+    base = EDITOR_THEMES.get(theme.strip().lower(), EDITOR_THEMES["obsidian"]).copy()
+    if overrides:
+        for key, raw in overrides.items():
+            if key in base:
+                norm = normalize_hex_color(raw)
+                if norm is not None:
+                    base[key] = norm
+    return base
+
+
+def _build_studio_qss(palette: dict[str, str]) -> str:
+    """Generate the Qt stylesheet dynamically from an active editor palette."""
+    wbg = palette["window_bg"]
+    cbg = palette["card_bg"]
+    pbg = palette["panel_bg"]
+    bbg = palette["button_bg"]
+    brd = palette["border"]
+    acc = palette["accent"]
+    acc2 = palette["accent_secondary"]
+    txt = palette["text_primary"]
+    mut = palette["text_muted"]
+    dng = palette["danger"]
+    guide = palette["circle_guide"]
+
+    is_light = _is_light_hex(cbg)
+    canvas_bg = _mix_hex(pbg, wbg, 0.45)
+    meta_bg = _mix_hex(pbg, cbg, 0.35)
+    meta_txt = _mix_hex(mut, txt, 0.25)
+    prog_bg = _mix_hex(cbg, acc, 0.16)
+    prog_brd = _mix_hex(cbg, acc, 0.46)
+    prog_txt = _mix_hex(acc, txt, 0.15) if is_light else guide
+    coord_bg = _mix_hex(pbg, wbg, 0.55)
+    inner_brd = _mix_hex(brd, pbg, 0.25)
+    btn_txt = txt if is_light else _mix_hex(txt, "#c8d2e6", 0.25)
+    btn_brd = _mix_hex(brd, bbg, 0.30) if is_light else _mix_hex(brd, "#ffffff", 0.08)
+    btn_hover = _mix_hex(bbg, "#000000" if is_light else "#ffffff", 0.07)
+    btn_hover_brd = _mix_hex(btn_brd, acc, 0.30)
+    save_txt = "#0f172a" if _is_light_hex(_mix_hex(acc, acc2, 0.5)) else "#ffffff"
+    save_hover_1 = _mix_hex(acc, "#ffffff", 0.14)
+    save_hover_2 = _mix_hex(acc2, "#ffffff", 0.14)
+    save_brd = _mix_hex(acc, "#ffffff", 0.25)
+    quit_bg = _mix_hex(cbg, dng, 0.10)
+    quit_brd = _mix_hex(cbg, dng, 0.34)
+    quit_hover_bg = _mix_hex(cbg, dng, 0.24)
+    quit_hover_txt = _mix_hex(dng, txt, 0.35) if is_light else _mix_hex(dng, "#ffffff", 0.35)
+
+    return f"""
+QMainWindow, QDialog {{
+    background-color: {wbg};
+    color: {txt};
+}}
+QWidget#rootContainer, QScrollArea#themeScroll, QWidget#themeScrollBody {{
+    background-color: {wbg};
+    border: none;
+}}
+QScrollBar:vertical {{
+    background: transparent;
+    width: 7px;
+    margin: 2px 0 2px 0;
+}}
+QScrollBar::handle:vertical {{
+    background: {brd};
+    border-radius: 3px;
+    min-height: 28px;
+}}
+QScrollBar::handle:vertical:hover {{
+    background: {acc};
+}}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{
+    background: none;
+    height: 0px;
+}}
+QFrame#headerBar {{
+    background-color: {cbg};
+    border: 1px solid {brd};
     border-radius: 10px;
-}
-QLabel#fileTitle {
-    color: #f3f6fc;
+}}
+QLabel#fileTitle {{
+    color: {txt};
     font-size: 14px;
     font-weight: 600;
-}
-QLabel#metaBadge {
-    background-color: #1e2330;
-    color: #9aa7bd;
-    border: 1px solid #2b3242;
+}}
+QLabel#metaBadge {{
+    background-color: {meta_bg};
+    color: {meta_txt};
+    border: 1px solid {brd};
     border-radius: 6px;
     padding: 3px 9px;
     font-size: 11px;
     font-weight: 500;
-}
-QLabel#progressBadge {
-    background-color: #182b3a;
-    color: #5cc8ff;
-    border: 1px solid #284b66;
+}}
+QLabel#progressBadge {{
+    background-color: {prog_bg};
+    color: {prog_txt};
+    border: 1px solid {prog_brd};
     border-radius: 6px;
     padding: 3px 10px;
     font-size: 11px;
     font-weight: 600;
-}
-QFrame#canvasFrame {
-    background-color: #12151c;
-    border: 1px solid #242936;
+}}
+QPushButton#themeBtn {{
+    background-color: {meta_bg};
+    color: {btn_txt};
+    border: 1px solid {brd};
+    border-radius: 6px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}}
+QPushButton#themeBtn:hover {{
+    background-color: {prog_bg};
+    color: {prog_txt};
+    border-color: {prog_brd};
+}}
+QFrame#canvasFrame {{
+    background-color: {canvas_bg};
+    border: 1px solid {brd};
     border-radius: 12px;
-}
-QFrame#sidebarCard {
-    background-color: #161922;
-    border: 1px solid #242936;
+}}
+QFrame#sidebarCard {{
+    background-color: {cbg};
+    border: 1px solid {brd};
     border-radius: 12px;
-}
-QFrame#innerPanel {
-    background-color: #1c202b;
-    border: 1px solid #282e3d;
+}}
+QFrame#innerPanel {{
+    background-color: {pbg};
+    border: 1px solid {inner_brd};
     border-radius: 10px;
-}
-QLabel#sectionLabel {
-    color: #8f9bb3;
+}}
+QLabel#sectionLabel {{
+    color: {mut};
     font-size: 10px;
     font-weight: 700;
     letter-spacing: 1.2px;
-}
-QLabel#coordPill {
-    background-color: #13161e;
-    color: #c7d2e5;
-    border: 1px solid #272d3c;
+}}
+QLabel#coordPill {{
+    background-color: {coord_bg};
+    color: {btn_txt};
+    border: 1px solid {brd};
     border-radius: 7px;
     padding: 5px 8px;
     font-family: monospace;
     font-size: 11px;
-}
-QLabel#shortcutText {
-    color: #8f9bb3;
+}}
+QLabel#shortcutText {{
+    color: {mut};
     font-size: 11px;
     line-height: 1.45;
-}
-QPushButton {
-    background-color: #212633;
-    color: #dce3f0;
-    border: 1px solid #2f3647;
+}}
+QLabel#dialogTitle {{
+    color: {txt};
+    font-size: 14px;
+    font-weight: 700;
+}}
+QLabel#colorRowLabel {{
+    color: {btn_txt};
+    font-size: 12px;
+    font-weight: 500;
+}}
+QLabel#hexTag {{
+    color: {mut};
+    font-family: monospace;
+    font-size: 11px;
+}}
+QPushButton {{
+    background-color: {bbg};
+    color: {btn_txt};
+    border: 1px solid {btn_brd};
     border-radius: 8px;
     padding: 7px 12px;
     font-size: 12px;
     font-weight: 500;
-}
-QPushButton:hover {
-    background-color: #2a3040;
-    border-color: #3e485e;
-}
-QPushButton:pressed {
-    background-color: #1c202b;
-}
-QPushButton#saveBtn {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2b9cd8, stop:1 #4c6ef5);
-    color: #ffffff;
-    border: 1px solid #48b2ea;
+}}
+QPushButton:hover {{
+    background-color: {btn_hover};
+    border-color: {btn_hover_brd};
+}}
+QPushButton:pressed {{
+    background-color: {pbg};
+}}
+QPushButton#presetBtn[active="true"] {{
+    background-color: {prog_bg};
+    color: {prog_txt};
+    border: 1px solid {acc};
+    font-weight: 700;
+}}
+QPushButton#saveBtn {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {acc}, stop:1 {acc2});
+    color: {save_txt};
+    border: 1px solid {save_brd};
     border-radius: 8px;
     padding: 10px 14px;
     font-size: 13px;
     font-weight: 700;
-}
-QPushButton#saveBtn:hover {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3ab0ee, stop:1 #5f7ff8);
-    border-color: #74ccff;
-}
-QPushButton#saveBtn:pressed {
-    background: #2386bb;
-}
-QPushButton#quitBtn {
-    background-color: #1d1a21;
-    color: #e58e8e;
-    border: 1px solid #44282e;
-}
-QPushButton#quitBtn:hover {
-    background-color: #3a1f25;
-    color: #ffb3b3;
-    border-color: #753944;
-}
+}}
+QPushButton#saveBtn:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 {save_hover_1}, stop:1 {save_hover_2});
+    border-color: {guide};
+}}
+QPushButton#saveBtn:pressed {{
+    background: {acc};
+}}
+QPushButton#quitBtn {{
+    background-color: {quit_bg};
+    color: {dng};
+    border: 1px solid {quit_brd};
+}}
+QPushButton#quitBtn:hover {{
+    background-color: {quit_hover_bg};
+    color: {quit_hover_txt};
+    border-color: {dng};
+}}
 """
+
+
+def _load_editor_appearance() -> tuple[str, dict[str, str]]:
+    """Load saved theme preset and color overrides cleanly (falls back on defaults)."""
+    try:
+        from .config import load_config
+
+        cfg = load_config()
+        return cfg.editor.theme, dict(cfg.editor.colors)
+    except Exception:
+        return "obsidian", {}
+
+
+def _save_editor_appearance(theme: str, colors: dict[str, str]) -> bool:
+    """Persist theme preset and color overrides into kdam config.json."""
+    try:
+        from .config import load_config, save_config
+
+        cfg = load_config()
+        cfg.editor.theme = theme.strip().lower() or "obsidian"
+        cfg.editor.colors = {
+            k: norm for k, v in colors.items() if (norm := normalize_hex_color(v)) is not None
+        }
+        save_config(cfg)
+        return True
+    except Exception:
+        return False
 
 
 class EditorQuit:
@@ -247,13 +413,15 @@ class CirclePreview(QWidget):
         fast_src: Image.Image,
         fast_scale: float,
         size: int = PREVIEW_SIZE,
+        palette: dict[str, str] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._fast_src = fast_src
         self._fast_scale = fast_scale
+        self._palette = dict(palette or EDITOR_THEMES["obsidian"])
         self._pixmap: QPixmap | None = None
-        # Add 8px outer margin so the accent halo ring renders cleanly without clipping
+        # Add 6px outer margin so the accent halo ring renders cleanly without clipping
         self._pad = 6
         self.setFixedSize(size + self._pad * 2, size + self._pad * 2)
 
@@ -262,6 +430,10 @@ class CirclePreview(QWidget):
         self._timer.setSingleShot(True)
         self._timer.setInterval(33)
         self._timer.timeout.connect(self._flush)
+
+    def set_palette(self, palette: dict[str, str]) -> None:
+        self._palette = dict(palette)
+        self.update()
 
     def update_crop(self, crop: dict) -> None:
         """Queue a preview redraw for the given crop (original image coords)."""
@@ -296,11 +468,13 @@ class CirclePreview(QWidget):
         s = self.width() - pad * 2
 
         # Outer subtle accent halo
+        acc = self._palette["accent"]
+        acc2 = self._palette["accent_secondary"]
         halo_grad = QLinearGradient(pad, pad, pad + s, pad + s)
-        halo_grad.setColorAt(0.0, QColor("#3daee9"))
-        halo_grad.setColorAt(1.0, QColor("#6384ff"))
+        halo_grad.setColorAt(0.0, QColor(acc))
+        halo_grad.setColorAt(1.0, QColor(acc2))
 
-        p.setPen(QPen(QColor(61, 174, 233, 55), 4))
+        p.setPen(QPen(_qcolor_with_alpha(acc, 55), 4))
         p.setBrush(Qt.NoBrush)
         p.drawEllipse(pad - 2, pad - 2, s + 4, s + 4)
 
@@ -311,7 +485,7 @@ class CirclePreview(QWidget):
             p.drawPixmap(pad, pad, self._pixmap)
             p.setClipping(False)
         else:
-            p.setBrush(QColor(35, 40, 52))
+            p.setBrush(QColor(self._palette["panel_bg"]))
             p.setPen(Qt.NoPen)
             p.drawEllipse(pad, pad, s, s)
 
@@ -367,8 +541,13 @@ class LiquidGlassSlider(QWidget):
     _TRACK_H = 6.0
     _MARGIN_X = 6.0
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        palette: dict[str, str] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._palette = dict(palette or EDITOR_THEMES["obsidian"])
         self._min = 0
         self._max = 100
         self._value = 0
@@ -388,6 +567,10 @@ class LiquidGlassSlider(QWidget):
         self._anim_timer = QTimer(self)
         self._anim_timer.setInterval(16)
         self._anim_timer.timeout.connect(self._on_anim_tick)
+
+    def set_palette(self, palette: dict[str, str]) -> None:
+        self._palette = dict(palette)
+        self.update()
 
     def minimum(self) -> int:
         return self._min
@@ -559,13 +742,20 @@ class LiquidGlassSlider(QWidget):
         cx = min_cx + t * (max_cx - min_cx)
         cy = h * 0.5
 
+        acc = self._palette["accent"]
+        acc2 = self._palette["accent_secondary"]
+        guide = self._palette["circle_guide"]
+        pbg = self._palette["panel_bg"]
+        is_light = _is_light_hex(pbg)
+
         # ── 1. Recessed track capsule ─────────────────────────────────────────
         track_rect = QRectF(gx, gy, gw, self._TRACK_H)
         track_path = QPainterPath()
         track_path.addRoundedRect(track_rect, track_radius, track_radius)
 
-        p.fillPath(track_path, QColor(14, 17, 25))
-        p.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
+        groove_hex = _mix_hex(pbg, "#64748b" if is_light else "#000000", 0.25 if is_light else 0.45)
+        p.fillPath(track_path, QColor(groove_hex))
+        p.setPen(QPen(QColor(0, 0, 0, 38) if is_light else QColor(255, 255, 255, 22), 1.0))
         p.setBrush(Qt.NoBrush)
         p.drawPath(track_path)
 
@@ -575,17 +765,17 @@ class LiquidGlassSlider(QWidget):
             p.save()
             p.setClipPath(track_path)
             fill_grad = QLinearGradient(gx, 0.0, gx + gw, 0.0)
-            fill_grad.setColorAt(0.0, QColor("#3daee9"))
-            fill_grad.setColorAt(1.0, QColor("#6384ff"))
+            fill_grad.setColorAt(0.0, QColor(acc))
+            fill_grad.setColorAt(1.0, QColor(acc2))
             p.fillRect(QRectF(gx, gy, fill_w, self._TRACK_H), fill_grad)
             # Subtle top inner gleam along active segment
             p.fillRect(
                 QRectF(gx, gy, fill_w, 1.4),
-                QColor(215, 245, 255, 95),
+                QColor(255, 255, 255, 95),
             )
             p.restore()
 
-        # ── 3. Ambient shadow & active cyan halo behind pill head ─────────────
+        # ── 3. Ambient shadow & active halo behind pill head ──────────────────
         active = self._hovered or self._pressed or self._dragging
         pw = self._PILL_W + (2.5 if self._pressed else (1.0 if self._hovered else 0.0))
         ph = self._PILL_H + (1.0 if self._pressed else 0.0)
@@ -593,7 +783,8 @@ class LiquidGlassSlider(QWidget):
         pill = QRectF(cx - pw * 0.5, cy - ph * 0.5, pw, ph)
 
         # Two-stage soft drop shadow
-        for dy, alpha, grow in ((2.2, 72, 1.5), (1.0, 96, 0.4)):
+        sh_alphas = ((2.2, 34, 1.5), (1.0, 48, 0.4)) if is_light else ((2.2, 72, 1.5), (1.0, 96, 0.4))
+        for dy, alpha, grow in sh_alphas:
             sh_rect = pill.adjusted(-grow, -grow + dy, grow, grow + dy)
             sh_path = QPainterPath()
             sh_path.addRoundedRect(sh_rect, (sh_rect.height()) * 0.5, (sh_rect.height()) * 0.5)
@@ -603,7 +794,7 @@ class LiquidGlassSlider(QWidget):
             halo_rect = pill.adjusted(-2.5, -2.5, 2.5, 2.5)
             halo_path = QPainterPath()
             halo_path.addRoundedRect(halo_rect, halo_rect.height() * 0.5, halo_rect.height() * 0.5)
-            p.fillPath(halo_path, QColor(92, 200, 255, 62 if self._pressed else 34))
+            p.fillPath(halo_path, _qcolor_with_alpha(guide, 62 if self._pressed else 34))
 
         # ── 4. Apple Liquid Glass translucent pill body ───────────────────────
         pill_path = QPainterPath()
@@ -614,10 +805,16 @@ class LiquidGlassSlider(QWidget):
 
         # Translucent glass volume (clear center lets track gradient refract through)
         glass_grad = QLinearGradient(pill.left(), pill.top(), pill.left(), pill.bottom())
-        glass_grad.setColorAt(0.0, QColor(255, 255, 255, 118 if active else 96))
-        glass_grad.setColorAt(0.36, QColor(220, 238, 255, 42))
-        glass_grad.setColorAt(0.75, QColor(165, 208, 255, 30))
-        glass_grad.setColorAt(1.0, QColor(215, 236, 255, 84 if active else 68))
+        if is_light:
+            glass_grad.setColorAt(0.0, QColor(255, 255, 255, 195 if active else 175))
+            glass_grad.setColorAt(0.40, QColor(240, 246, 255, 90))
+            glass_grad.setColorAt(0.78, QColor(210, 226, 248, 70))
+            glass_grad.setColorAt(1.0, QColor(255, 255, 255, 155))
+        else:
+            glass_grad.setColorAt(0.0, QColor(255, 255, 255, 118 if active else 96))
+            glass_grad.setColorAt(0.36, QColor(220, 238, 255, 42))
+            glass_grad.setColorAt(0.75, QColor(165, 208, 255, 30))
+            glass_grad.setColorAt(1.0, QColor(215, 236, 255, 84 if active else 68))
         p.fillPath(pill_path, glass_grad)
 
         # Curved-edge horizontal caustic refraction near left & right capsule ends
@@ -638,7 +835,7 @@ class LiquidGlassSlider(QWidget):
         spec_path = QPainterPath()
         spec_path.addRoundedRect(spec_rect, spec_rect.height() * 0.5, spec_rect.height() * 0.5)
         spec_grad = QLinearGradient(spec_rect.topLeft(), spec_rect.bottomLeft())
-        spec_grad.setColorAt(0.0, QColor(255, 255, 255, 185 if active else 155))
+        spec_grad.setColorAt(0.0, QColor(255, 255, 255, 210 if is_light else (185 if active else 155)))
         spec_grad.setColorAt(1.0, QColor(255, 255, 255, 8))
         p.fillPath(spec_path, spec_grad)
 
@@ -646,7 +843,7 @@ class LiquidGlassSlider(QWidget):
         inner_rect = pill.adjusted(1.3, 1.3, -1.3, -1.3)
         inner_path = QPainterPath()
         inner_path.addRoundedRect(inner_rect, inner_rect.height() * 0.5, inner_rect.height() * 0.5)
-        p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
+        p.setPen(QPen(QColor(255, 255, 255, 110 if is_light else 42), 1.0))
         p.setBrush(Qt.NoBrush)
         p.drawPath(inner_path)
 
@@ -654,10 +851,15 @@ class LiquidGlassSlider(QWidget):
 
         # ── 5. Outer Fresnel glass rim stroke ─────────────────────────────────
         rim_grad = QLinearGradient(pill.topLeft(), pill.bottomRight())
-        rim_grad.setColorAt(0.0, QColor(255, 255, 255, 240 if active else 212))
-        rim_grad.setColorAt(0.45, QColor(180, 226, 255, 150))
-        rim_grad.setColorAt(0.80, QColor(105, 165, 230, 120))
-        rim_grad.setColorAt(1.0, QColor(230, 244, 255, 195))
+        if is_light:
+            rim_grad.setColorAt(0.0, _qcolor_with_alpha(self._palette["text_primary"], 130))
+            rim_grad.setColorAt(0.5, _qcolor_with_alpha(acc, 165 if active else 120))
+            rim_grad.setColorAt(1.0, _qcolor_with_alpha(self._palette["text_primary"], 150))
+        else:
+            rim_grad.setColorAt(0.0, QColor(255, 255, 255, 240 if active else 212))
+            rim_grad.setColorAt(0.45, _qcolor_with_alpha(guide, 155))
+            rim_grad.setColorAt(0.80, _qcolor_with_alpha(acc, 125))
+            rim_grad.setColorAt(1.0, QColor(230, 244, 255, 195))
         p.setPen(QPen(rim_grad, 1.5 if active else 1.25))
         p.setBrush(Qt.NoBrush)
         p.drawPath(pill_path)
@@ -679,11 +881,13 @@ class ImageCropWidget(QWidget):
         pil_image: Image.Image,
         display_pm: QPixmap,
         initial_crop: dict | None = None,
+        palette: dict[str, str] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.iw, self.ih = pil_image.size
         self._display_pm = display_pm
+        self._palette = dict(palette or EDITOR_THEMES["obsidian"])
 
         if initial_crop and all(k in initial_crop for k in ("x", "y", "size")):
             self.crop_x = int(initial_crop["x"])
@@ -730,6 +934,10 @@ class ImageCropWidget(QWidget):
     def get_crop(self) -> dict:
         return {"x": self.crop_x, "y": self.crop_y, "size": self.crop_size}
 
+    def set_palette(self, palette: dict[str, str]) -> None:
+        self._palette = dict(palette)
+        self.update()
+
     def set_crop_size_centered(self, new_size: int) -> None:
         """Resize the crop square around its current center (used by slider)."""
         cx = self.crop_x + self.crop_size // 2
@@ -769,9 +977,10 @@ class ImageCropWidget(QWidget):
 
         dw, dh, scale, ox, oy = self._display_params()
 
-        # Subtle checkerboard behind transparent regions
+        pal = self._palette
+        # Subtle backdrop behind transparent regions
         img_rect = QRect(ox, oy, dw, dh)
-        p.fillRect(img_rect, QColor("#1a1e28"))
+        p.fillRect(img_rect, QColor(pal["panel_bg"]))
 
         # Pre-cached display pixmap
         scaled = self._display_pm.scaled(dw, dh, Qt.KeepAspectRatio, Qt.SmoothTransformation)
@@ -781,27 +990,31 @@ class ImageCropWidget(QWidget):
         cx, cy = self._img_to_w(self.crop_x, self.crop_y)
         cs = max(2, int(self.crop_size * scale))
 
-        # Outer dark studio scrim around crop square
+        # Outer dim scrim around crop square
         outer = QPainterPath()
         outer.addRect(float(ox), float(oy), float(dw), float(dh))
         inner_sq = QPainterPath()
         inner_sq.addRect(float(cx), float(cy), float(cs), float(cs))
-        p.fillPath(outer.subtracted(inner_sq), QColor(7, 9, 13, 175))
+        p.fillPath(outer.subtracted(inner_sq), _qcolor_with_alpha(pal["scrim"], 175))
 
         # Subtle corner mask between crop square and KDE's inscribed circle
         inner_circle = QPainterPath()
         inner_circle.addEllipse(float(cx), float(cy), float(cs), float(cs))
-        p.fillPath(inner_sq.subtracted(inner_circle), QColor(7, 9, 13, 72))
+        p.fillPath(inner_sq.subtracted(inner_circle), _qcolor_with_alpha(pal["scrim"], 72))
 
         # Dashed circular avatar guide inside the square
-        circle_pen = QPen(QColor(92, 200, 255, 135 if self._drag_mode else 95), 1.25, Qt.DashLine)
+        circle_pen = QPen(
+            _qcolor_with_alpha(pal["circle_guide"], 145 if self._drag_mode else 100),
+            1.25,
+            Qt.DashLine,
+        )
         p.setPen(circle_pen)
         p.setBrush(Qt.NoBrush)
         p.drawEllipse(cx, cy, cs, cs)
 
         # Rule-of-thirds gridlines
         third = cs / 3.0
-        p.setPen(QPen(QColor(255, 255, 255, 58 if self._drag_mode else 36), 1))
+        p.setPen(QPen(_qcolor_with_alpha(pal["gridlines"], 64 if self._drag_mode else 38), 1))
         for i in (1, 2):
             p.drawLine(int(cx + third * i), cy, int(cx + third * i), cy + cs)
             p.drawLine(cx, int(cy + third * i), cx + cs, int(cy + third * i))
@@ -809,12 +1022,14 @@ class ImageCropWidget(QWidget):
         # Subtle center crosshair while dragging or resizing
         if self._drag_mode is not None:
             mx, my = cx + cs // 2, cy + cs // 2
-            p.setPen(QPen(QColor(92, 200, 255, 180), 1.5))
+            p.setPen(QPen(_qcolor_with_alpha(pal["circle_guide"], 190), 1.5))
             p.drawLine(mx - 6, my, mx + 6, my)
             p.drawLine(mx, my - 6, mx, my + 6)
 
         # Crop square border
-        border_col = QColor("#5cc8ff") if self._drag_mode else QColor(240, 244, 252, 210)
+        border_col = (
+            QColor(pal["circle_guide"]) if self._drag_mode else _qcolor_with_alpha(pal["crop_border"], 215)
+        )
         p.setPen(QPen(border_col, 1.5))
         p.setBrush(Qt.NoBrush)
         p.drawRect(cx, cy, cs, cs)
@@ -828,7 +1043,7 @@ class ImageCropWidget(QWidget):
             ("br", cx + cs, cy + cs, -1, -1),
         ):
             active = self._drag_mode == corner or self._hover_zone == corner
-            col = QColor("#5cc8ff") if active else QColor("#ffffff")
+            col = QColor(pal["circle_guide"]) if active else QColor(pal["crop_handles"])
             p.setPen(QPen(col, 3.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             p.drawLine(sx, sy, sx + dx * arm, sy)
             p.drawLine(sx, sy, sx, sy + dy * arm)
@@ -845,10 +1060,17 @@ class ImageCropWidget(QWidget):
         px = max(ox + 4, min(cx + (cs - tw) // 2, ox + dw - tw - 4))
         py = cy + cs + 8 if (cy + cs + th + 10) <= (oy + dh) else max(oy + 4, cy + cs - th - 8)
         pill_rect = QRect(px, py, tw, th)
-        p.setPen(QPen(QColor(61, 174, 233, 140) if self._drag_mode else QColor(255, 255, 255, 45), 1))
-        p.setBrush(QColor(15, 18, 25, 215))
+        p.setPen(
+            QPen(
+                _qcolor_with_alpha(pal["accent"], 155)
+                if self._drag_mode
+                else _qcolor_with_alpha(pal["border"], 210),
+                1,
+            )
+        )
+        p.setBrush(_qcolor_with_alpha(pal["card_bg"], 225))
         p.drawRoundedRect(pill_rect, 6, 6)
-        p.setPen(QColor("#e8eef8"))
+        p.setPen(QColor(pal["text_primary"]))
         p.drawText(pill_rect, Qt.AlignCenter, label_txt)
 
     # ── Hit tests ─────────────────────────────────────────────────────────────
@@ -983,6 +1205,221 @@ class ImageCropWidget(QWidget):
         self.crop_changed.emit(self.crop_x, self.crop_y, self.crop_size)
 
 
+# ── Theme & per-component color customization dialog ─────────────────────────
+
+
+class ThemeStudioDialog(QDialog):
+    """Live theme preset switcher and per-component color customizer dialog."""
+
+    def __init__(
+        self,
+        theme: str,
+        custom_colors: dict[str, str],
+        on_change,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._orig_theme = theme
+        self._orig_colors = dict(custom_colors)
+        self._theme = theme if theme in EDITOR_THEMES else "obsidian"
+        self._colors = dict(custom_colors)
+        self._on_change = on_change
+        self._preset_btns: dict[str, QPushButton] = {}
+        self._swatch_btns: dict[str, tuple[QPushButton, QLabel]] = {}
+
+        self.setWindowTitle("Editor Appearance")
+        self.setModal(True)
+        self.setFixedSize(490, 580)
+        self._build_ui()
+        self._refresh_visuals()
+
+    def _active_palette(self) -> dict[str, str]:
+        return resolve_editor_palette(self._theme, self._colors)
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 16, 16, 16)
+        outer.setSpacing(12)
+
+        hdr = QLabel("🎨  Customize Editor Appearance")
+        hdr.setObjectName("dialogTitle")
+        outer.addWidget(hdr)
+
+        sub = QLabel("Switch preset themes or click any color swatch to customize individual components.")
+        sub.setObjectName("shortcutText")
+        sub.setWordWrap(True)
+        outer.addWidget(sub)
+
+        # Presets card
+        preset_card = QFrame()
+        preset_card.setObjectName("innerPanel")
+        pl = QVBoxLayout(preset_card)
+        pl.setContentsMargins(12, 10, 12, 10)
+        pl.setSpacing(8)
+
+        p_hdr = QLabel("THEME PRESETS")
+        p_hdr.setObjectName("sectionLabel")
+        pl.addWidget(p_hdr)
+
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        for idx, (key, pal) in enumerate(EDITOR_THEMES.items()):
+            label = EDITOR_THEME_LABELS.get(key, key.title())
+            btn = QPushButton(f"●  {label}")
+            btn.setObjectName("presetBtn")
+            btn.setToolTip(f"Apply {label} preset ({pal['accent']})")
+            btn.clicked.connect(lambda _chk=False, k=key: self._select_preset(k))
+            self._preset_btns[key] = btn
+            grid.addWidget(btn, idx // 3, idx % 3)
+        pl.addLayout(grid)
+        outer.addWidget(preset_card)
+
+        # Scrollable component color swatches
+        scroll = QScrollArea()
+        scroll.setObjectName("themeScroll")
+        scroll.setWidgetResizable(True)
+        body = QWidget()
+        body.setObjectName("themeScrollBody")
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(0, 0, 4, 0)
+        bl.setSpacing(10)
+
+        grouped: dict[str, list[tuple[str, str]]] = {}
+        for key, title, cat in EDITOR_COLOR_KEYS:
+            grouped.setdefault(cat, []).append((key, title))
+
+        for cat, items in grouped.items():
+            card = QFrame()
+            card.setObjectName("innerPanel")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(12, 10, 12, 10)
+            cl.setSpacing(8)
+
+            cat_lbl = QLabel(cat.upper())
+            cat_lbl.setObjectName("sectionLabel")
+            cl.addWidget(cat_lbl)
+
+            for key, title in items:
+                row = QHBoxLayout()
+                row.setSpacing(10)
+
+                name_lbl = QLabel(title)
+                name_lbl.setObjectName("colorRowLabel")
+                row.addWidget(name_lbl, stretch=1)
+
+                hex_lbl = QLabel()
+                hex_lbl.setObjectName("hexTag")
+                hex_lbl.setMinimumWidth(62)
+                hex_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                row.addWidget(hex_lbl)
+
+                swatch = QPushButton()
+                swatch.setFixedSize(56, 24)
+                swatch.setCursor(Qt.PointingHandCursor)
+                swatch.setToolTip(f"Pick color for {title}")
+                swatch.clicked.connect(lambda _chk=False, k=key, t=title: self._pick_color(k, t))
+                row.addWidget(swatch)
+
+                self._swatch_btns[key] = (swatch, hex_lbl)
+                cl.addLayout(row)
+
+            bl.addWidget(card)
+
+        bl.addStretch()
+        scroll.setWidget(body)
+        outer.addWidget(scroll, stretch=1)
+
+        # Footer action buttons
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+
+        reset_btn = QPushButton("↺  Reset Colors")
+        reset_btn.setToolTip("Clear custom color overrides and restore active preset defaults")
+        reset_btn.clicked.connect(self._reset_overrides)
+        foot.addWidget(reset_btn)
+
+        foot.addStretch()
+
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        foot.addWidget(cancel_btn)
+
+        save_btn = QPushButton("✓  Save Theme")
+        save_btn.setObjectName("saveBtn")
+        save_btn.setDefault(True)
+        save_btn.clicked.connect(self.accept)
+        foot.addWidget(save_btn)
+
+        outer.addLayout(foot)
+
+    def _select_preset(self, theme_key: str) -> None:
+        self._theme = theme_key
+        self._colors.clear()
+        self._notify_and_refresh()
+
+    def _reset_overrides(self) -> None:
+        self._colors.clear()
+        self._notify_and_refresh()
+
+    def _pick_color(self, key: str, title: str) -> None:
+        pal = self._active_palette()
+        initial = QColor(pal[key])
+        dlg = QColorDialog(initial, self)
+        dlg.setWindowTitle(f"Select Color — {title}")
+
+        def _on_live_color(col: QColor) -> None:
+            if col.isValid():
+                self._colors[key] = col.name().lower()
+                self._notify_and_refresh()
+
+        dlg.currentColorChanged.connect(_on_live_color)
+        if dlg.exec_() == QDialog.Accepted:
+            chosen = dlg.selectedColor()
+            if chosen.isValid():
+                self._colors[key] = chosen.name().lower()
+                self._notify_and_refresh()
+        else:
+            # Revert live preview if individual color picker was cancelled
+            if key in self._colors:
+                orig_val = pal[key]
+                preset_default = EDITOR_THEMES[self._theme][key]
+                if orig_val == preset_default:
+                    self._colors.pop(key, None)
+                else:
+                    self._colors[key] = orig_val
+                self._notify_and_refresh()
+
+    def _notify_and_refresh(self) -> None:
+        self._on_change(self._theme, dict(self._colors))
+        self._refresh_visuals()
+
+    def _refresh_visuals(self) -> None:
+        pal = self._active_palette()
+        self.setStyleSheet(_build_studio_qss(pal))
+
+        for key, btn in self._preset_btns.items():
+            is_active = key == self._theme
+            btn.setProperty("active", "true" if is_active else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+        brd = pal["border"]
+        for key, (swatch, hex_lbl) in self._swatch_btns.items():
+            col = pal[key]
+            hex_lbl.setText(col)
+            swatch.setStyleSheet(
+                f"background-color: {col}; border: 1px solid {brd}; border-radius: 6px; padding: 0;"
+            )
+
+    def reject(self) -> None:
+        # Restore appearance from before dialog was opened
+        self._on_change(self._orig_theme, dict(self._orig_colors))
+        super().reject()
+
+    def selected_appearance(self) -> tuple[str, dict[str, str]]:
+        return self._theme, dict(self._colors)
+
+
 # ── Main window ───────────────────────────────────────────────────────────────
 
 
@@ -998,12 +1435,21 @@ class CropEditorWindow(QMainWindow):
         image_path: str,
         initial_crop: dict | None = None,
         progress: tuple[int, int] | None = None,
+        theme: str | None = None,
+        custom_colors: dict[str, str] | None = None,
     ) -> None:
         super().__init__()
         self.result_crop: dict | None = None
         self._quit: bool = False
         self.image_path = image_path
         self._progress = progress
+
+        saved_theme, saved_colors = _load_editor_appearance()
+        self._theme: str = (theme or saved_theme).strip().lower() or "obsidian"
+        self._custom_colors: dict[str, str] = (
+            dict(custom_colors) if custom_colors is not None else saved_colors
+        )
+        self._palette: dict[str, str] = resolve_editor_palette(self._theme, self._custom_colors)
 
         try:
             pil_image = Image.open(image_path)
@@ -1040,12 +1486,44 @@ class CropEditorWindow(QMainWindow):
             self._fast_src = pil_image.convert("RGBA")
             self._fast_scale = 1.0
 
-        self.setStyleSheet(_STUDIO_QSS)
+        self.setStyleSheet(_build_studio_qss(self._palette))
         title_suffix = f" ({progress[0]}/{progress[1]})" if progress else ""
         self.setWindowTitle(f"KDAM Studio — {Path(image_path).name}{title_suffix}")
         self.setMinimumSize(860, 620)
         self.resize(980, 680)
         self._build_ui(initial_crop)
+
+    def _apply_appearance(
+        self,
+        theme: str,
+        colors: dict[str, str],
+        *,
+        persist: bool = False,
+    ) -> None:
+        """Apply a preset theme and component color overrides live across all widgets."""
+        self._theme = theme.strip().lower() or "obsidian"
+        self._custom_colors = dict(colors)
+        self._palette = resolve_editor_palette(self._theme, self._custom_colors)
+        self.setStyleSheet(_build_studio_qss(self._palette))
+        if hasattr(self, "crop_widget"):
+            self.crop_widget.set_palette(self._palette)
+        if hasattr(self, "preview"):
+            self.preview.set_palette(self._palette)
+        if hasattr(self, "size_slider"):
+            self.size_slider.set_palette(self._palette)
+        if persist:
+            _save_editor_appearance(self._theme, self._custom_colors)
+
+    def _open_theme_customizer(self) -> None:
+        dlg = ThemeStudioDialog(
+            self._theme,
+            self._custom_colors,
+            on_change=lambda th, cols: self._apply_appearance(th, cols, persist=False),
+            parent=self,
+        )
+        if dlg.exec_() == QDialog.Accepted:
+            th, cols = dlg.selected_appearance()
+            self._apply_appearance(th, cols, persist=True)
 
     def _build_ui(self, initial_crop: dict | None) -> None:
         root = QWidget()
@@ -1076,6 +1554,12 @@ class CropEditorWindow(QMainWindow):
 
         hl.addStretch()
 
+        self.theme_btn = QPushButton("🎨  Theme")
+        self.theme_btn.setObjectName("themeBtn")
+        self.theme_btn.setToolTip("Customize editor theme preset and component colors")
+        self.theme_btn.clicked.connect(self._open_theme_customizer)
+        hl.addWidget(self.theme_btn)
+
         if self._progress is not None:
             idx, total = self._progress
             prog_badge = QLabel(f"Image {idx} of {total}")
@@ -1092,7 +1576,12 @@ class CropEditorWindow(QMainWindow):
         canvas_frame.setObjectName("canvasFrame")
         cf_layout = QVBoxLayout(canvas_frame)
         cf_layout.setContentsMargins(6, 6, 6, 6)
-        self.crop_widget = ImageCropWidget(self.pil_image, self._display_pm, initial_crop)
+        self.crop_widget = ImageCropWidget(
+            self.pil_image,
+            self._display_pm,
+            initial_crop,
+            palette=self._palette,
+        )
         self.crop_widget.crop_changed.connect(self._on_crop_changed)
         cf_layout.addWidget(self.crop_widget)
         body.addWidget(canvas_frame, stretch=1)
@@ -1117,7 +1606,12 @@ class CropEditorWindow(QMainWindow):
         lbl.setAlignment(Qt.AlignCenter)
         pc.addWidget(lbl)
 
-        self.preview = CirclePreview(self._fast_src, self._fast_scale, PREVIEW_SIZE)
+        self.preview = CirclePreview(
+            self._fast_src,
+            self._fast_scale,
+            PREVIEW_SIZE,
+            palette=self._palette,
+        )
         pw = QWidget()
         pw.setFixedHeight(self.preview.height())
         pl = QHBoxLayout(pw)
@@ -1146,7 +1640,7 @@ class CropEditorWindow(QMainWindow):
 
         min_px = min(MIN_CROP_PX, iw, ih)
         max_px = max(min_px, min(iw, ih))
-        self.size_slider = LiquidGlassSlider()
+        self.size_slider = LiquidGlassSlider(palette=self._palette)
         self.size_slider.setRange(min_px, max_px)
         self.size_slider.setValue(self.crop_widget.crop_size, animate=False)
         self.size_slider.setToolTip("Adjust square crop size")

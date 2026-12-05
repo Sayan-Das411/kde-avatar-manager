@@ -414,6 +414,36 @@ class TestSmoothSliderAndCornerDelta:
             slider.snap_visual()
             assert slider._visual_value == 1000.0
 
+    def test_resolve_editor_palette_and_qss_generation(self):
+        """Preset themes, hex normalization, custom overrides, and QSS build cleanly."""
+        with patch.dict(sys.modules, self._qt_mocks()):
+            import importlib
+
+            import kdam.editor as ed
+
+            importlib.reload(ed)
+
+            pal = ed.resolve_editor_palette(
+                "emerald",
+                {
+                    "accent": "#0F8",
+                    "crop_border": "#ff00cc",
+                    "invalid_key": "#112233",
+                    "border": "not-hex",
+                },
+            )
+            assert pal["window_bg"] == ed.EDITOR_THEMES["emerald"]["window_bg"]
+            assert pal["accent"] == "#00ff88"
+            assert pal["crop_border"] == "#ff00cc"
+            assert pal["border"] == ed.EDITOR_THEMES["emerald"]["border"]
+
+            for theme_name in ed.EDITOR_THEMES:
+                t_pal = ed.resolve_editor_palette(theme_name)
+                qss = ed._build_studio_qss(t_pal)
+                assert t_pal["window_bg"] in qss
+                assert t_pal["accent"] in qss
+                assert "QPushButton#themeBtn" in qss
+
 
 # ── Log format tests ──────────────────────────────────────────────────────────
 

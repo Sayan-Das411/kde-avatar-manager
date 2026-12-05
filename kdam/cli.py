@@ -208,6 +208,14 @@ def help_cmd(command_name: tuple) -> None:
                 ("config set rotation.weekday sun", "Day of week for 'weekly' mode (mon..sun)"),
                 ("config set rotation.order <order>", "random | sequential | weighted | lru | deck"),
                 ("config set rotation.lru_pool_size <K>", "default (dynamic 10-50, 15%) | custom integer K"),
+                (
+                    "config set editor.theme <name>",
+                    "obsidian | midnight | amethyst | emerald | amber | daylight",
+                ),
+                (
+                    "config set editor.color.<part> <#hex>",
+                    "Customize any editor color component (or 'reset')",
+                ),
                 ("config show", "Print full config as JSON"),
             ],
         )
@@ -319,11 +327,12 @@ def help_cmd(command_name: tuple) -> None:
     ctrl.add_column("Effect")
     for action, effect in [
         ("Drag inside square", "Move crop region"),
-        ("Drag ◼ bottom-right", "Resize crop square"),
-        ("Scroll wheel", "Resize (±5%)"),
+        ("Drag ◼ any corner", "Resize crop square cleanly from any corner"),
+        ("Scroll wheel / slider", "Resize smoothly (±5% or drag glass pill)"),
         ("Arrow keys", "Nudge 1 px"),
         ("Shift + Arrow keys", "Nudge 10 px"),
         ("+ / −", "Resize"),
+        ("🎨 Theme button", "Switch presets & customize every component color live"),
         ("Enter / Return", "Save crop"),
         ("Esc", "Skip image"),
     ]:

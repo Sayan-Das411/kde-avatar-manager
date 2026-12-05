@@ -112,3 +112,61 @@ class TestDirectory:
         d = Directory.from_dict({"path": "/bar"})
         assert d.recursive is False
         assert d.enabled is True
+
+
+class TestEditorConfigAndThemeCLI:
+    """Verify EditorConfig persistence and `kdam config set editor.*` commands."""
+
+    def test_editor_config_round_trip(self, tmp_path, monkeypatch):
+        _patch_paths(tmp_path, monkeypatch)
+        from kdam.config import load_config, save_config
+
+        cfg = load_config()
+        assert cfg.editor.theme == "obsidian"
+        assert cfg.editor.colors == {}
+
+        cfg.editor.theme = "amethyst"
+        cfg.editor.colors = {"accent": "#ff4d6d", "crop_border": "#00ffcc"}
+        save_config(cfg)
+
+        cfg2 = load_config()
+        assert cfg2.editor.theme == "amethyst"
+        assert cfg2.editor.colors == {"accent": "#ff4d6d", "crop_border": "#00ffcc"}
+
+    def test_cli_config_set_editor_theme_and_colors(self, tmp_path, monkeypatch):
+        from click.testing import CliRunner
+
+        _patch_paths(tmp_path, monkeypatch)
+        from kdam.cli import cli
+        from kdam.config import load_config
+
+        runner = CliRunner()
+
+        r1 = runner.invoke(cli, ["config", "set", "editor.theme", "daylight"])
+        assert r1.exit_code == 0
+        assert load_config().editor.theme == "daylight"
+
+        r2 = runner.invoke(cli, ["config", "set", "editor.color.accent", "#F0A"])
+        assert r2.exit_code == 0
+        assert load_config().editor.colors["accent"] == "#ff00aa"
+
+        r3 = runner.invoke(cli, ["config", "set", "editor.color.accent", "reset"])
+        assert r3.exit_code == 0
+        assert "accent" not in load_config().editor.colors
+
+        runner.invoke(cli, ["config", "set", "editor.color.crop_border", "#112233"])
+        r4 = runner.invoke(cli, ["config", "set", "editor.colors", "reset"])
+        assert r4.exit_code == 0
+        assert load_config().editor.colors == {}
+
+    def test_cli_config_set_editor_validation_errors(self, tmp_path, monkeypatch):
+        from click.testing import CliRunner
+
+        _patch_paths(tmp_path, monkeypatch)
+        from kdam.cli import cli
+
+        runner = CliRunner()
+        assert runner.invoke(cli, ["config", "set", "editor.theme", "nonexistent"]).exit_code != 0
+        assert runner.invoke(cli, ["config", "set", "editor.color.nope", "#123456"]).exit_code != 0
+        assert runner.invoke(cli, ["config", "set", "editor.color.accent", "not-a-color"]).exit_code != 0
+        assert runner.invoke(cli, ["config", "set", "editor.colors", "bad"]).exit_code != 0
