@@ -35,7 +35,7 @@ import sys
 from pathlib import Path
 
 from PIL import Image
-from PyQt5.QtCore import QPoint, QRect, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QPoint, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
     QFont,
@@ -56,12 +56,11 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSizePolicy,
-    QSlider,
     QVBoxLayout,
     QWidget,
 )
 
-PREVIEW_SIZE = 168  # px — circular preview diameter
+PREVIEW_SIZE = 152  # px — circular preview diameter
 HANDLE_HIT = 16  # px — corner hit-test target radius
 HANDLE_ARM = 14  # px — visual L-bracket arm length
 MIN_CROP_PX = 32  # minimum crop size in image pixels
@@ -139,27 +138,6 @@ QLabel#shortcutText {
     color: #8f9bb3;
     font-size: 11px;
     line-height: 1.45;
-}
-QSlider::groove:horizontal {
-    height: 5px;
-    background: #272d3c;
-    border-radius: 2px;
-}
-QSlider::sub-page:horizontal {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3daee9, stop:1 #6384ff);
-    border-radius: 2px;
-}
-QSlider::handle:horizontal {
-    background: #eef3fb;
-    border: 2px solid #3daee9;
-    width: 14px;
-    height: 14px;
-    margin: -5px 0;
-    border-radius: 8px;
-}
-QSlider::handle:horizontal:hover {
-    background: #ffffff;
-    border-color: #66c7ff;
 }
 QPushButton {
     background-color: #212633;
@@ -340,6 +318,349 @@ class CirclePreview(QWidget):
         p.setPen(QPen(halo_grad, 2))
         p.setBrush(Qt.NoBrush)
         p.drawEllipse(pad, pad, s, s)
+
+
+# ── Pure interaction & animation math helpers ────────────────────────────────
+
+
+def _corner_delta(u: float, v: float) -> float:
+    """Compute continuous square resize delta from outward corner displacements (u, v).
+
+    When dragging both axes outward or both inward (u * v >= 0), tracks the
+    dominant axis 1:1. When dragging outward on one axis and inward on the other
+    (u * v < 0), blends cleanly via (u + v) so crossing |u| == |v| never jumps.
+    """
+    if u * v >= 0:
+        return u if abs(u) >= abs(v) else v
+    return u + v
+
+
+def _smooth_slider_step(
+    visual: float,
+    target: float,
+    min_val: int,
+    max_val: int,
+    factor: float = 0.28,
+) -> tuple[float, bool]:
+    """Advance visual slider position smoothly toward target.
+
+    Returns ``(new_visual, done)`` where ``done`` is True once the indicator
+    has converged within sub-pixel threshold of ``target``.
+    """
+    span = max(1, max_val - min_val)
+    diff = float(target) - float(visual)
+    if abs(diff) / span <= 0.0015:
+        return float(target), True
+    return float(visual) + diff * factor, False
+
+
+# ── Custom Apple Liquid Glass pill slider ────────────────────────────────────
+
+
+class LiquidGlassSlider(QWidget):
+    """Pill-shaped Apple Liquid Glass horizontal slider with smooth value tracking."""
+
+    valueChanged = pyqtSignal(int)
+
+    _PILL_W = 36.0
+    _PILL_H = 18.0
+    _TRACK_H = 6.0
+    _MARGIN_X = 6.0
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._min = 0
+        self._max = 100
+        self._value = 0
+        self._visual_value = 0.0
+        self._dragging = False
+        self._track_dragging = False
+        self._pressed = False
+        self._hovered = False
+        self._press_x = 0.0
+        self._drag_offset_x = 0.0
+
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setFixedHeight(30)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(16)
+        self._anim_timer.timeout.connect(self._on_anim_tick)
+
+    def minimum(self) -> int:
+        return self._min
+
+    def maximum(self) -> int:
+        return self._max
+
+    def value(self) -> int:
+        return self._value
+
+    def setMinimum(self, value: int) -> None:  # noqa: N802
+        self._min = int(value)
+        if self._max < self._min:
+            self._max = self._min
+        self._value = max(self._min, min(self._value, self._max))
+        self._visual_value = max(float(self._min), min(self._visual_value, float(self._max)))
+        self.update()
+
+    def setMaximum(self, value: int) -> None:  # noqa: N802
+        self._max = max(self._min, int(value))
+        self._value = max(self._min, min(self._value, self._max))
+        self._visual_value = max(float(self._min), min(self._visual_value, float(self._max)))
+        self.update()
+
+    def setRange(self, minimum: int, maximum: int) -> None:  # noqa: N802
+        self._min = int(minimum)
+        self._max = max(self._min, int(maximum))
+        self._value = max(self._min, min(self._value, self._max))
+        self._visual_value = max(float(self._min), min(self._visual_value, float(self._max)))
+        self.update()
+
+    def snap_visual(self) -> None:
+        """Immediately align the visual pill head to the logical value."""
+        self._anim_timer.stop()
+        self._visual_value = float(self._value)
+        self.update()
+
+    def setValue(self, value: int, *, animate: bool = True) -> None:  # noqa: N802
+        """Set slider value; smoothly animates pill head unless disabled or dragging."""
+        clamped = max(self._min, min(int(value), self._max))
+        changed = clamped != self._value
+        self._value = clamped
+        if self._dragging or not animate:
+            self._anim_timer.stop()
+            self._visual_value = float(clamped)
+            self.update()
+        else:
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        if changed:
+            self.valueChanged.emit(clamped)
+
+    def _on_anim_tick(self) -> None:
+        new_vis, done = _smooth_slider_step(
+            self._visual_value,
+            float(self._value),
+            self._min,
+            self._max,
+        )
+        self._visual_value = new_vis
+        if done:
+            self._anim_timer.stop()
+        self.update()
+
+    def _track_bounds(self) -> tuple[float, float, float, float]:
+        gx = self._MARGIN_X
+        gw = max(1.0, float(self.width()) - 2.0 * self._MARGIN_X)
+        min_cx = gx + self._PILL_W * 0.5
+        max_cx = max(min_cx, gx + gw - self._PILL_W * 0.5)
+        return gx, gw, min_cx, max_cx
+
+    def _fraction_for(self, val: float) -> float:
+        span = self._max - self._min
+        if span <= 0:
+            return 0.0
+        return max(0.0, min(1.0, (val - self._min) / float(span)))
+
+    def _cx_to_float_value(self, cx: float) -> float:
+        _, _, min_cx, max_cx = self._track_bounds()
+        usable = max_cx - min_cx
+        if usable <= 0 or self._max <= self._min:
+            return float(self._min)
+        t = max(0.0, min(1.0, (cx - min_cx) / usable))
+        return self._min + t * float(self._max - self._min)
+
+    def _pill_center_x(self, val: float) -> float:
+        _, _, min_cx, max_cx = self._track_bounds()
+        return min_cx + self._fraction_for(val) * (max_cx - min_cx)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.LeftButton:
+            return
+        pos_x = float(event.pos().x())
+        vis_cx = self._pill_center_x(self._visual_value)
+        self._pressed = True
+        self._press_x = pos_x
+
+        if abs(pos_x - vis_cx) <= (self._PILL_W * 0.5 + 4.0):
+            # Grabbed directly on the liquid glass pill — zero-jump 1:1 tracking
+            self._dragging = True
+            self._track_dragging = False
+            self._drag_offset_x = pos_x - vis_cx
+            self._anim_timer.stop()
+            self.update()
+        else:
+            # Clicked along track — smoothly glide pill toward clicked point
+            self._dragging = False
+            self._track_dragging = True
+            target = round(self._cx_to_float_value(pos_x))
+            self.setValue(target, animate=True)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        pos_x = float(event.pos().x())
+        if self.rect().contains(event.pos()):
+            self.setCursor(Qt.PointingHandCursor)
+
+        if self._track_dragging and abs(pos_x - self._press_x) > 4.0:
+            self._track_dragging = False
+            self._dragging = True
+            self._drag_offset_x = 0.0
+            self._anim_timer.stop()
+
+        if not self._dragging:
+            return
+
+        target_cx = pos_x - self._drag_offset_x
+        fval = self._cx_to_float_value(target_cx)
+        clamped = max(self._min, min(round(fval), self._max))
+        self._visual_value = fval
+        if clamped != self._value:
+            self._value = clamped
+            self.valueChanged.emit(clamped)
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._pressed = False
+            self._dragging = False
+            self._track_dragging = False
+            # Snap any subpixel remainder cleanly onto integer value
+            if abs(self._visual_value - self._value) > 0.01 and not self._anim_timer.isActive():
+                self._anim_timer.start()
+            self.update()
+
+    def enterEvent(self, _event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, _event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        step = max(1, (self._max - self._min) // 25)
+        delta = step if event.angleDelta().y() > 0 else -step
+        self.setValue(self._value + delta, animate=True)
+        event.accept()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+
+        h = float(self.height())
+        gx, gw, min_cx, max_cx = self._track_bounds()
+        gy = (h - self._TRACK_H) * 0.5
+        track_radius = self._TRACK_H * 0.5
+
+        t = self._fraction_for(self._visual_value)
+        cx = min_cx + t * (max_cx - min_cx)
+        cy = h * 0.5
+
+        # ── 1. Recessed track capsule ─────────────────────────────────────────
+        track_rect = QRectF(gx, gy, gw, self._TRACK_H)
+        track_path = QPainterPath()
+        track_path.addRoundedRect(track_rect, track_radius, track_radius)
+
+        p.fillPath(track_path, QColor(14, 17, 25))
+        p.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(track_path)
+
+        # ── 2. Active luminous gradient fill (ends smoothly inside glass lens) ─
+        fill_w = t * gw
+        if fill_w > 0.5:
+            p.save()
+            p.setClipPath(track_path)
+            fill_grad = QLinearGradient(gx, 0.0, gx + gw, 0.0)
+            fill_grad.setColorAt(0.0, QColor("#3daee9"))
+            fill_grad.setColorAt(1.0, QColor("#6384ff"))
+            p.fillRect(QRectF(gx, gy, fill_w, self._TRACK_H), fill_grad)
+            # Subtle top inner gleam along active segment
+            p.fillRect(
+                QRectF(gx, gy, fill_w, 1.4),
+                QColor(215, 245, 255, 95),
+            )
+            p.restore()
+
+        # ── 3. Ambient shadow & active cyan halo behind pill head ─────────────
+        active = self._hovered or self._pressed or self._dragging
+        pw = self._PILL_W + (2.5 if self._pressed else (1.0 if self._hovered else 0.0))
+        ph = self._PILL_H + (1.0 if self._pressed else 0.0)
+        pill_rx = ph * 0.5
+        pill = QRectF(cx - pw * 0.5, cy - ph * 0.5, pw, ph)
+
+        # Two-stage soft drop shadow
+        for dy, alpha, grow in ((2.2, 72, 1.5), (1.0, 96, 0.4)):
+            sh_rect = pill.adjusted(-grow, -grow + dy, grow, grow + dy)
+            sh_path = QPainterPath()
+            sh_path.addRoundedRect(sh_rect, (sh_rect.height()) * 0.5, (sh_rect.height()) * 0.5)
+            p.fillPath(sh_path, QColor(0, 0, 0, alpha))
+
+        if active:
+            halo_rect = pill.adjusted(-2.5, -2.5, 2.5, 2.5)
+            halo_path = QPainterPath()
+            halo_path.addRoundedRect(halo_rect, halo_rect.height() * 0.5, halo_rect.height() * 0.5)
+            p.fillPath(halo_path, QColor(92, 200, 255, 62 if self._pressed else 34))
+
+        # ── 4. Apple Liquid Glass translucent pill body ───────────────────────
+        pill_path = QPainterPath()
+        pill_path.addRoundedRect(pill, pill_rx, pill_rx)
+
+        p.save()
+        p.setClipPath(pill_path)
+
+        # Translucent glass volume (clear center lets track gradient refract through)
+        glass_grad = QLinearGradient(pill.left(), pill.top(), pill.left(), pill.bottom())
+        glass_grad.setColorAt(0.0, QColor(255, 255, 255, 118 if active else 96))
+        glass_grad.setColorAt(0.36, QColor(220, 238, 255, 42))
+        glass_grad.setColorAt(0.75, QColor(165, 208, 255, 30))
+        glass_grad.setColorAt(1.0, QColor(215, 236, 255, 84 if active else 68))
+        p.fillPath(pill_path, glass_grad)
+
+        # Curved-edge horizontal caustic refraction near left & right capsule ends
+        edge_grad = QLinearGradient(pill.left(), cy, pill.right(), cy)
+        edge_grad.setColorAt(0.0, QColor(255, 255, 255, 68))
+        edge_grad.setColorAt(0.24, QColor(255, 255, 255, 0))
+        edge_grad.setColorAt(0.76, QColor(255, 255, 255, 0))
+        edge_grad.setColorAt(1.0, QColor(255, 255, 255, 68))
+        p.fillPath(pill_path, edge_grad)
+
+        # Glossy upper specular meniscus (curved lens highlight)
+        spec_rect = QRectF(
+            pill.left() + 2.5,
+            pill.top() + 1.4,
+            max(4.0, pw - 5.0),
+            ph * 0.44,
+        )
+        spec_path = QPainterPath()
+        spec_path.addRoundedRect(spec_rect, spec_rect.height() * 0.5, spec_rect.height() * 0.5)
+        spec_grad = QLinearGradient(spec_rect.topLeft(), spec_rect.bottomLeft())
+        spec_grad.setColorAt(0.0, QColor(255, 255, 255, 185 if active else 155))
+        spec_grad.setColorAt(1.0, QColor(255, 255, 255, 8))
+        p.fillPath(spec_path, spec_grad)
+
+        # Faint bottom internal bounce gleam
+        inner_rect = pill.adjusted(1.3, 1.3, -1.3, -1.3)
+        inner_path = QPainterPath()
+        inner_path.addRoundedRect(inner_rect, inner_rect.height() * 0.5, inner_rect.height() * 0.5)
+        p.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(inner_path)
+
+        p.restore()
+
+        # ── 5. Outer Fresnel glass rim stroke ─────────────────────────────────
+        rim_grad = QLinearGradient(pill.topLeft(), pill.bottomRight())
+        rim_grad.setColorAt(0.0, QColor(255, 255, 255, 240 if active else 212))
+        rim_grad.setColorAt(0.45, QColor(180, 226, 255, 150))
+        rim_grad.setColorAt(0.80, QColor(105, 165, 230, 120))
+        rim_grad.setColorAt(1.0, QColor(230, 244, 255, 195))
+        p.setPen(QPen(rim_grad, 1.5 if active else 1.25))
+        p.setBrush(Qt.NoBrush)
+        p.drawPath(pill_path)
 
 
 # ── Interactive crop canvas ───────────────────────────────────────────────────
@@ -591,12 +912,12 @@ class ImageCropWidget(QWidget):
             self.crop_x = int(sx + dx)
             self.crop_y = int(sy + dy)
         elif self._drag_mode == "br":
-            delta = dx if abs(dx) >= abs(dy) else dy
+            delta = _corner_delta(dx, dy)
             max_s = min(self.iw - sx, self.ih - sy)
             self.crop_x, self.crop_y = sx, sy
             self.crop_size = max(min_px, min(int(ss + delta), max_s))
         elif self._drag_mode == "tl":
-            delta = -dx if abs(dx) >= abs(dy) else -dy
+            delta = _corner_delta(-dx, -dy)
             rx, by = sx + ss, sy + ss
             max_s = min(rx, by)
             new_s = max(min_px, min(int(ss + delta), max_s))
@@ -604,7 +925,7 @@ class ImageCropWidget(QWidget):
             self.crop_x = rx - new_s
             self.crop_y = by - new_s
         elif self._drag_mode == "tr":
-            delta = dx if abs(dx) >= abs(dy) else -dy
+            delta = _corner_delta(dx, -dy)
             by = sy + ss
             max_s = min(self.iw - sx, by)
             new_s = max(min_px, min(int(ss + delta), max_s))
@@ -612,7 +933,7 @@ class ImageCropWidget(QWidget):
             self.crop_x = sx
             self.crop_y = by - new_s
         elif self._drag_mode == "bl":
-            delta = -dx if abs(dx) >= abs(dy) else dy
+            delta = _corner_delta(-dx, dy)
             rx = sx + ss
             max_s = min(rx, self.ih - sy)
             new_s = max(min_px, min(int(ss + delta), max_s))
@@ -722,8 +1043,8 @@ class CropEditorWindow(QMainWindow):
         self.setStyleSheet(_STUDIO_QSS)
         title_suffix = f" ({progress[0]}/{progress[1]})" if progress else ""
         self.setWindowTitle(f"KDAM Studio — {Path(image_path).name}{title_suffix}")
-        self.setMinimumSize(840, 560)
-        self.resize(980, 650)
+        self.setMinimumSize(860, 620)
+        self.resize(980, 680)
         self._build_ui(initial_crop)
 
     def _build_ui(self, initial_crop: dict | None) -> None:
@@ -781,14 +1102,14 @@ class CropEditorWindow(QMainWindow):
         sidebar.setObjectName("sidebarCard")
         sidebar.setFixedWidth(268)
         sb = QVBoxLayout(sidebar)
-        sb.setContentsMargins(14, 14, 14, 14)
-        sb.setSpacing(12)
+        sb.setContentsMargins(12, 12, 12, 12)
+        sb.setSpacing(10)
 
         # Preview Card
         preview_card = QFrame()
         preview_card.setObjectName("innerPanel")
         pc = QVBoxLayout(preview_card)
-        pc.setContentsMargins(12, 12, 12, 12)
+        pc.setContentsMargins(12, 10, 12, 10)
         pc.setSpacing(8)
 
         lbl = QLabel("LOCK SCREEN PREVIEW")
@@ -798,8 +1119,9 @@ class CropEditorWindow(QMainWindow):
 
         self.preview = CirclePreview(self._fast_src, self._fast_scale, PREVIEW_SIZE)
         pw = QWidget()
+        pw.setFixedHeight(self.preview.height())
         pl = QHBoxLayout(pw)
-        pl.setContentsMargins(0, 2, 0, 2)
+        pl.setContentsMargins(0, 0, 0, 0)
         pl.addStretch()
         pl.addWidget(self.preview)
         pl.addStretch()
@@ -824,10 +1146,9 @@ class CropEditorWindow(QMainWindow):
 
         min_px = min(MIN_CROP_PX, iw, ih)
         max_px = max(min_px, min(iw, ih))
-        self.size_slider = QSlider(Qt.Horizontal)
-        self.size_slider.setMinimum(min_px)
-        self.size_slider.setMaximum(max_px)
-        self.size_slider.setValue(self.crop_widget.crop_size)
+        self.size_slider = LiquidGlassSlider()
+        self.size_slider.setRange(min_px, max_px)
+        self.size_slider.setValue(self.crop_widget.crop_size, animate=False)
         self.size_slider.setToolTip("Adjust square crop size")
         self.size_slider.valueChanged.connect(self._on_slider_changed)
         cc.addWidget(self.size_slider)
@@ -892,12 +1213,13 @@ class CropEditorWindow(QMainWindow):
         body.addWidget(sidebar)
         outer.addLayout(body, stretch=1)
 
-        # Trigger initial preview + slider sync
+        # Trigger initial preview + slider sync (snap pill without opening glide)
         self._on_crop_changed(
             self.crop_widget.crop_x,
             self.crop_widget.crop_y,
             self.crop_widget.crop_size,
         )
+        self.size_slider.snap_visual()
 
     def _on_slider_changed(self, value: int) -> None:
         if value != self.crop_widget.crop_size:
@@ -908,7 +1230,7 @@ class CropEditorWindow(QMainWindow):
         self.coord_label.setText(f"x={x}  y={y}  •  {size}×{size} px")
         if hasattr(self, "size_slider") and self.size_slider.value() != size:
             self.size_slider.blockSignals(True)
-            self.size_slider.setValue(size)
+            self.size_slider.setValue(size, animate=True)
             self.size_slider.blockSignals(False)
 
     def _save(self) -> None:

@@ -302,6 +302,119 @@ class TestKeyPressEventNoneSafety:
         )
 
 
+# ── Smooth resize & LiquidGlassSlider logic ─────────────────────────────────
+
+
+class TestSmoothSliderAndCornerDelta:
+    """Verify continuous corner resizing math and smooth slider interpolation."""
+
+    def _qt_mocks(self):
+        return {
+            "PyQt5": MagicMock(),
+            "PyQt5.QtWidgets": MagicMock(),
+            "PyQt5.QtCore": MagicMock(),
+            "PyQt5.QtGui": MagicMock(),
+        }
+
+    def test_corner_delta_continuous_across_diagonal_boundaries(self):
+        """Opposite-sign (u, v) should blend without jumping when |u| crosses |v|."""
+        with patch.dict(sys.modules, self._qt_mocks()):
+            import importlib
+
+            import kdam.editor as ed
+
+            importlib.reload(ed)
+            corner_delta = ed._corner_delta
+
+        # Same sign -> 1:1 along dominant axis
+        assert corner_delta(40.0, 10.0) == 40.0
+        assert corner_delta(40.0, 40.0) == 40.0
+        assert corner_delta(-30.0, -5.0) == -30.0
+
+        # Axis boundary -> no jump between same-sign and opposite-sign quadrants
+        assert corner_delta(40.0, 0.0) == 40.0
+        assert corner_delta(40.0, -0.5) == 39.5
+
+        # Anti-diagonal |u| == |v| -> no sudden flip when v moves 1px from -40 to -41
+        assert corner_delta(40.0, -40.0) == 0.0
+        assert corner_delta(40.0, -41.0) == -1.0
+
+    def test_smooth_slider_step_interpolates_and_converges(self):
+        """_smooth_slider_step eases smoothly instead of jumping directly to target."""
+        with patch.dict(sys.modules, self._qt_mocks()):
+            import importlib
+
+            import kdam.editor as ed
+
+            importlib.reload(ed)
+            smooth_step = ed._smooth_slider_step
+
+        vis = 100.0
+        target = 800.0
+        first, done = smooth_step(vis, target, 32, 1000)
+        assert not done
+        assert 100.0 < first < 800.0
+
+        # Iterate until converged cleanly
+        for _ in range(60):
+            vis, done = smooth_step(vis, target, 32, 1000)
+            if done:
+                break
+        assert done
+        assert vis == target
+
+    def test_liquid_glass_slider_smooth_tracking_and_clamping(self):
+        """LiquidGlassSlider updates value, animates _visual_value smoothly, and snaps cleanly."""
+
+        class _StubWidget:
+            def __init__(self, *_a, **_kw):
+                self._w = 216
+
+            def width(self):
+                return self._w
+
+            def height(self):
+                return 30
+
+            def __getattr__(self, _name):
+                return MagicMock()
+
+        mocks = self._qt_mocks()
+        mocks["PyQt5.QtWidgets"].QWidget = _StubWidget
+        mocks["PyQt5.QtCore"].pyqtSignal = lambda *_a: MagicMock()
+        timer_inst = MagicMock()
+        timer_inst.isActive.return_value = False
+        mocks["PyQt5.QtCore"].QTimer = MagicMock(return_value=timer_inst)
+
+        with patch.dict(sys.modules, mocks):
+            import importlib
+
+            import kdam.editor as ed
+
+            importlib.reload(ed)
+            slider = ed.LiquidGlassSlider()
+            slider.setRange(32, 1000)
+            slider.setValue(200, animate=False)
+            assert slider.value() == 200
+            assert slider._visual_value == 200.0
+
+            # External update with animate=True should start timer and NOT jump _visual_value
+            slider.setValue(800, animate=True)
+            assert slider.value() == 800
+            assert slider._visual_value == 200.0
+            timer_inst.start.assert_called()
+
+            # Advancing ticks smoothly interpolates toward 800
+            slider._on_anim_tick()
+            assert 200.0 < slider._visual_value < 800.0
+
+            # Clamping and snap_visual
+            slider.setValue(9999, animate=True)
+            assert slider.value() == 1000
+            slider.snap_visual()
+            assert slider._visual_value == 1000.0
+
+
 # ── Log format tests ──────────────────────────────────────────────────────────
 
 
