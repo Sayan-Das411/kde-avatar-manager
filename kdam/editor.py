@@ -1,4 +1,4 @@
-"""PyQt5 crop editor — lets the user drag-select the square avatar crop region.
+"""PyQt5 crop editor — modern dark-studio square & circular avatar cropper.
 
 Performance design
 ------------------
@@ -14,11 +14,13 @@ Performance design
 Controls
 --------
 - Drag inside crop square  → move
-- Drag bottom-right handle → resize
-- Scroll wheel             → resize (±5%)
+- Drag any corner bracket  → resize (keeps opposite corner anchored)
+- Scroll wheel / slider    → resize (±5%)
 - Arrow keys               → nudge 1 px  (Shift → 10 px)
-- +/–                      → resize
-- Reset button             → re-centre crop square to image centre
+- + / −                    → resize
+- Center / Max Fit buttons → re-centre or expand crop to max square
+- Enter / Return           → Save Crop
+- Esc                      → Skip image
 
 Return values of open_crop_editor()
 ------------------------------------
@@ -33,11 +35,13 @@ import sys
 from pathlib import Path
 
 from PIL import Image
-from PyQt5.QtCore import QPoint, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QPoint, QRect, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
+    QFont,
     QImage,
     QKeyEvent,
+    QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
@@ -45,19 +49,161 @@ from PyQt5.QtGui import (
 )
 from PyQt5.QtWidgets import (
     QApplication,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
     QPushButton,
     QSizePolicy,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
 
-PREVIEW_SIZE = 170  # px — circular preview diameter
-HANDLE_SIZE = 14  # px — resize handle corner square
+PREVIEW_SIZE = 168  # px — circular preview diameter
+HANDLE_HIT = 16  # px — corner hit-test target radius
+HANDLE_ARM = 14  # px — visual L-bracket arm length
 MIN_CROP_PX = 32  # minimum crop size in image pixels
+
+_MAX_DISPLAY_PX = 1800
+_MAX_PREVIEW_SRC_PX = 800
+
+_STUDIO_QSS = """
+QMainWindow {
+    background-color: #0f1116;
+    color: #e6eaf2;
+}
+QWidget#rootContainer {
+    background-color: #0f1116;
+}
+QFrame#headerBar {
+    background-color: #161922;
+    border: 1px solid #242936;
+    border-radius: 10px;
+}
+QLabel#fileTitle {
+    color: #f3f6fc;
+    font-size: 14px;
+    font-weight: 600;
+}
+QLabel#metaBadge {
+    background-color: #1e2330;
+    color: #9aa7bd;
+    border: 1px solid #2b3242;
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 500;
+}
+QLabel#progressBadge {
+    background-color: #182b3a;
+    color: #5cc8ff;
+    border: 1px solid #284b66;
+    border-radius: 6px;
+    padding: 3px 10px;
+    font-size: 11px;
+    font-weight: 600;
+}
+QFrame#canvasFrame {
+    background-color: #12151c;
+    border: 1px solid #242936;
+    border-radius: 12px;
+}
+QFrame#sidebarCard {
+    background-color: #161922;
+    border: 1px solid #242936;
+    border-radius: 12px;
+}
+QFrame#innerPanel {
+    background-color: #1c202b;
+    border: 1px solid #282e3d;
+    border-radius: 10px;
+}
+QLabel#sectionLabel {
+    color: #8f9bb3;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1.2px;
+}
+QLabel#coordPill {
+    background-color: #13161e;
+    color: #c7d2e5;
+    border: 1px solid #272d3c;
+    border-radius: 7px;
+    padding: 5px 8px;
+    font-family: monospace;
+    font-size: 11px;
+}
+QLabel#shortcutText {
+    color: #8f9bb3;
+    font-size: 11px;
+    line-height: 1.45;
+}
+QSlider::groove:horizontal {
+    height: 5px;
+    background: #272d3c;
+    border-radius: 2px;
+}
+QSlider::sub-page:horizontal {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3daee9, stop:1 #6384ff);
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    background: #eef3fb;
+    border: 2px solid #3daee9;
+    width: 14px;
+    height: 14px;
+    margin: -5px 0;
+    border-radius: 8px;
+}
+QSlider::handle:horizontal:hover {
+    background: #ffffff;
+    border-color: #66c7ff;
+}
+QPushButton {
+    background-color: #212633;
+    color: #dce3f0;
+    border: 1px solid #2f3647;
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 12px;
+    font-weight: 500;
+}
+QPushButton:hover {
+    background-color: #2a3040;
+    border-color: #3e485e;
+}
+QPushButton:pressed {
+    background-color: #1c202b;
+}
+QPushButton#saveBtn {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #2b9cd8, stop:1 #4c6ef5);
+    color: #ffffff;
+    border: 1px solid #48b2ea;
+    border-radius: 8px;
+    padding: 10px 14px;
+    font-size: 13px;
+    font-weight: 700;
+}
+QPushButton#saveBtn:hover {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #3ab0ee, stop:1 #5f7ff8);
+    border-color: #74ccff;
+}
+QPushButton#saveBtn:pressed {
+    background: #2386bb;
+}
+QPushButton#quitBtn {
+    background-color: #1d1a21;
+    color: #e58e8e;
+    border: 1px solid #44282e;
+}
+QPushButton#quitBtn:hover {
+    background-color: #3a1f25;
+    color: #ffb3b3;
+    border-color: #753944;
+}
+"""
 
 
 class EditorQuit:
@@ -84,11 +230,6 @@ class EditorQuit:
 # Module-level singleton — callers use `result is EDITOR_QUIT`
 EDITOR_QUIT: EditorQuit = EditorQuit()
 
-# Max side length for the pre-scaled display pixmap
-_MAX_DISPLAY_PX = 1800
-# Max side length for the fast-preview source image (PIL, for cropping)
-_MAX_PREVIEW_SRC_PX = 800
-
 
 # ── Silence KDE font-config Qt warnings ───────────────────────────────────────
 
@@ -97,7 +238,6 @@ def _qt_msg_handler(msg_type: int, context, message: str) -> None:
     """Drop harmless 'QFont::fromString: Invalid description' noise from KDE."""
     if "QFont::fromString" in message:
         return
-    # Everything else: write to stderr as Qt normally would
     import sys as _sys
 
     _sys.stderr.write(message + "\n")
@@ -122,7 +262,7 @@ def _pil_to_pixmap(pil_img: Image.Image) -> QPixmap:
 
 
 class CirclePreview(QWidget):
-    """Live circular preview — throttled to ≤30 fps so it never blocks drag."""
+    """Live circular avatar preview — throttled to <=30 fps so it never blocks drag."""
 
     def __init__(
         self,
@@ -132,13 +272,14 @@ class CirclePreview(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self._fast_src = fast_src  # pre-scaled PIL image for cheap cropping
-        self._fast_scale = fast_scale  # ratio: fast_src_px / original_px
+        self._fast_src = fast_src
+        self._fast_scale = fast_scale
         self._pixmap: QPixmap | None = None
-        self.setFixedSize(size, size)
+        # Add 8px outer margin so the accent halo ring renders cleanly without clipping
+        self._pad = 6
+        self.setFixedSize(size + self._pad * 2, size + self._pad * 2)
 
-        # Throttle: at most one PIL operation per 33 ms (~30 fps)
-        self._pending: dict | None = None  # crop dict in original coords
+        self._pending: dict | None = None
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(33)
@@ -148,7 +289,7 @@ class CirclePreview(QWidget):
         """Queue a preview redraw for the given crop (original image coords)."""
         self._pending = crop
         if not self._timer.isActive():
-            self._flush()  # render immediately for the first event in a burst
+            self._flush()
 
     def _flush(self) -> None:
         if self._pending is None:
@@ -156,7 +297,6 @@ class CirclePreview(QWidget):
         crop = self._pending
         self._pending = None
 
-        # Map original crop coords → fast-source coords
         x = int(crop["x"] * self._fast_scale)
         y = int(crop["y"] * self._fast_scale)
         s = max(1, int(crop["size"] * self._fast_scale))
@@ -165,7 +305,7 @@ class CirclePreview(QWidget):
         y = max(0, min(y, ih - 1))
         s = max(1, min(s, iw - x, ih - y))
 
-        side = self.width()
+        side = self.width() - self._pad * 2
         cropped = self._fast_src.crop((x, y, x + s, y + s)).resize((side, side), Image.BILINEAR)
         self._pixmap = _pil_to_pixmap(cropped)
         self.update()
@@ -173,27 +313,40 @@ class CirclePreview(QWidget):
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        s = self.width()
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        pad = self._pad
+        s = self.width() - pad * 2
+
+        # Outer subtle accent halo
+        halo_grad = QLinearGradient(pad, pad, pad + s, pad + s)
+        halo_grad.setColorAt(0.0, QColor("#3daee9"))
+        halo_grad.setColorAt(1.0, QColor("#6384ff"))
+
+        p.setPen(QPen(QColor(61, 174, 233, 55), 4))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(pad - 2, pad - 2, s + 4, s + 4)
 
         if self._pixmap:
             clip = QPainterPath()
-            clip.addEllipse(0, 0, s, s)
+            clip.addEllipse(pad, pad, s, s)
             p.setClipPath(clip)
-            p.drawPixmap(0, 0, self._pixmap)
+            p.drawPixmap(pad, pad, self._pixmap)
             p.setClipping(False)
         else:
-            p.fillRect(0, 0, s, s, QColor(60, 60, 60))
+            p.setBrush(QColor(35, 40, 52))
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(pad, pad, s, s)
 
-        p.setPen(QPen(QColor(180, 180, 180), 2))
+        p.setPen(QPen(halo_grad, 2))
         p.setBrush(Qt.NoBrush)
-        p.drawEllipse(1, 1, s - 2, s - 2)
+        p.drawEllipse(pad, pad, s, s)
 
 
 # ── Interactive crop canvas ───────────────────────────────────────────────────
 
 
 class ImageCropWidget(QWidget):
-    """Image canvas with a draggable + resizable crop square.
+    """Image canvas with draggable, 4-corner-resizable crop square and circular guide.
 
     paintEvent only ever draws the pre-cached QPixmap — no PIL work during drag.
     """
@@ -203,15 +356,14 @@ class ImageCropWidget(QWidget):
     def __init__(
         self,
         pil_image: Image.Image,
-        display_pm: QPixmap,  # pre-built, display-fit pixmap
+        display_pm: QPixmap,
         initial_crop: dict | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.iw, self.ih = pil_image.size
-        self._display_pm = display_pm  # never recomputed during drag
+        self._display_pm = display_pm
 
-        # Initialise crop square
         if initial_crop and all(k in initial_crop for k in ("x", "y", "size")):
             self.crop_x = int(initial_crop["x"])
             self.crop_y = int(initial_crop["y"])
@@ -222,113 +374,206 @@ class ImageCropWidget(QWidget):
             self.crop_y = (self.ih - self.crop_size) // 2
         self._clamp()
 
-        # Drag state
-        self._drag_mode: str | None = None  # 'move' | 'resize'
+        # Drag state: None | 'move' | 'tl' | 'tr' | 'bl' | 'br'
+        self._drag_mode: str | None = None
+        self._hover_zone: str | None = None
         self._drag_origin: QPoint = QPoint()
         self._drag_start: tuple[int, int, int] = (self.crop_x, self.crop_y, self.crop_size)
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.setMinimumSize(400, 300)
+        self.setMinimumSize(440, 340)
 
     # ── Coordinate helpers ────────────────────────────────────────────────────
 
     def _display_params(self) -> tuple[int, int, float, int, int]:
-        """(disp_w, disp_h, scale, offset_x, offset_y) to fit image in widget."""
-        ww, wh = self.width(), self.height()
+        """(disp_w, disp_h, scale, offset_x, offset_y) to fit image cleanly with 16px margin."""
+        pad = 16
+        ww = max(1, self.width() - pad * 2)
+        wh = max(1, self.height() - pad * 2)
         scale = min(ww / self.iw, wh / self.ih)
-        dw, dh = int(self.iw * scale), int(self.ih * scale)
-        return dw, dh, scale, (ww - dw) // 2, (wh - dh) // 2
+        dw, dh = max(1, int(self.iw * scale)), max(1, int(self.ih * scale))
+        return dw, dh, scale, pad + (ww - dw) // 2, pad + (wh - dh) // 2
 
     def _img_to_w(self, ix: int, iy: int) -> tuple[int, int]:
         _, _, scale, ox, oy = self._display_params()
         return int(ix * scale) + ox, int(iy * scale) + oy
 
     def _clamp(self) -> None:
-        self.crop_size = max(MIN_CROP_PX, min(self.crop_size, self.iw, self.ih))
+        min_px = min(MIN_CROP_PX, self.iw, self.ih)
+        self.crop_size = max(min_px, min(self.crop_size, self.iw, self.ih))
         self.crop_x = max(0, min(self.crop_x, self.iw - self.crop_size))
         self.crop_y = max(0, min(self.crop_y, self.ih - self.crop_size))
 
     def get_crop(self) -> dict:
         return {"x": self.crop_x, "y": self.crop_y, "size": self.crop_size}
 
+    def set_crop_size_centered(self, new_size: int) -> None:
+        """Resize the crop square around its current center (used by slider)."""
+        cx = self.crop_x + self.crop_size // 2
+        cy = self.crop_y + self.crop_size // 2
+        min_px = min(MIN_CROP_PX, self.iw, self.ih)
+        clamped_size = max(min_px, min(new_size, self.iw, self.ih))
+        self.crop_size = clamped_size
+        self.crop_x = cx - clamped_size // 2
+        self.crop_y = cy - clamped_size // 2
+        self._clamp()
+        self.update()
+        self.crop_changed.emit(self.crop_x, self.crop_y, self.crop_size)
+
+    def reset_centered(self) -> None:
+        """Expand to max square centered on the image."""
+        self.crop_size = min(self.iw, self.ih)
+        self.crop_x = (self.iw - self.crop_size) // 2
+        self.crop_y = (self.ih - self.crop_size) // 2
+        self._clamp()
+        self.update()
+        self.crop_changed.emit(self.crop_x, self.crop_y, self.crop_size)
+
+    def center_keep_size(self) -> None:
+        """Center the crop box without changing its current size."""
+        self.crop_x = (self.iw - self.crop_size) // 2
+        self.crop_y = (self.ih - self.crop_size) // 2
+        self._clamp()
+        self.update()
+        self.crop_changed.emit(self.crop_x, self.crop_y, self.crop_size)
+
     # ── Paint — PIL-free ──────────────────────────────────────────────────────
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
 
         dw, dh, scale, ox, oy = self._display_params()
 
-        # Draw pre-cached display pixmap (scaled to fit, fast)
+        # Subtle checkerboard behind transparent regions
+        img_rect = QRect(ox, oy, dw, dh)
+        p.fillRect(img_rect, QColor("#1a1e28"))
+
+        # Pre-cached display pixmap
         scaled = self._display_pm.scaled(dw, dh, Qt.KeepAspectRatio, Qt.SmoothTransformation)
         p.drawPixmap(ox, oy, scaled)
 
         # Crop square in widget coords
         cx, cy = self._img_to_w(self.crop_x, self.crop_y)
-        cs = max(1, int(self.crop_size * scale))
+        cs = max(2, int(self.crop_size * scale))
 
-        # Dark overlay — four rects surrounding the crop area
-        dim = QColor(0, 0, 0, 140)
-        p.fillRect(ox, oy, dw, cy - oy, dim)
-        p.fillRect(ox, cy + cs, dw, oy + dh - cy - cs, dim)
-        p.fillRect(ox, cy, cx - ox, cs, dim)
-        p.fillRect(cx + cs, cy, ox + dw - cx - cs, cs, dim)
+        # Outer dark studio scrim around crop square
+        outer = QPainterPath()
+        outer.addRect(float(ox), float(oy), float(dw), float(dh))
+        inner_sq = QPainterPath()
+        inner_sq.addRect(float(cx), float(cy), float(cs), float(cs))
+        p.fillPath(outer.subtracted(inner_sq), QColor(7, 9, 13, 175))
 
-        # Crop border
-        p.setPen(QPen(Qt.white, 2))
+        # Subtle corner mask between crop square and KDE's inscribed circle
+        inner_circle = QPainterPath()
+        inner_circle.addEllipse(float(cx), float(cy), float(cs), float(cs))
+        p.fillPath(inner_sq.subtracted(inner_circle), QColor(7, 9, 13, 72))
+
+        # Dashed circular avatar guide inside the square
+        circle_pen = QPen(QColor(92, 200, 255, 135 if self._drag_mode else 95), 1.25, Qt.DashLine)
+        p.setPen(circle_pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(cx, cy, cs, cs)
+
+        # Rule-of-thirds gridlines
+        third = cs / 3.0
+        p.setPen(QPen(QColor(255, 255, 255, 58 if self._drag_mode else 36), 1))
+        for i in (1, 2):
+            p.drawLine(int(cx + third * i), cy, int(cx + third * i), cy + cs)
+            p.drawLine(cx, int(cy + third * i), cx + cs, int(cy + third * i))
+
+        # Subtle center crosshair while dragging or resizing
+        if self._drag_mode is not None:
+            mx, my = cx + cs // 2, cy + cs // 2
+            p.setPen(QPen(QColor(92, 200, 255, 180), 1.5))
+            p.drawLine(mx - 6, my, mx + 6, my)
+            p.drawLine(mx, my - 6, mx, my + 6)
+
+        # Crop square border
+        border_col = QColor("#5cc8ff") if self._drag_mode else QColor(240, 244, 252, 210)
+        p.setPen(QPen(border_col, 1.5))
         p.setBrush(Qt.NoBrush)
         p.drawRect(cx, cy, cs, cs)
 
-        # Rule-of-thirds
-        third = cs // 3
-        p.setPen(QPen(QColor(255, 255, 255, 65), 1))
-        for i in (1, 2):
-            p.drawLine(cx + third * i, cy, cx + third * i, cy + cs)
-            p.drawLine(cx, cy + third * i, cx + cs, cy + third * i)
+        # Crisp L-shaped corner handles on all 4 corners
+        arm = min(HANDLE_ARM, max(6, cs // 5))
+        for corner, sx, sy, dx, dy in (
+            ("tl", cx, cy, 1, 1),
+            ("tr", cx + cs, cy, -1, 1),
+            ("bl", cx, cy + cs, 1, -1),
+            ("br", cx + cs, cy + cs, -1, -1),
+        ):
+            active = self._drag_mode == corner or self._hover_zone == corner
+            col = QColor("#5cc8ff") if active else QColor("#ffffff")
+            p.setPen(QPen(col, 3.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.drawLine(sx, sy, sx + dx * arm, sy)
+            p.drawLine(sx, sy, sx, sy + dy * arm)
 
-        # Resize handle (bottom-right white square)
-        p.fillRect(
-            cx + cs - HANDLE_SIZE, cy + cs - HANDLE_SIZE, HANDLE_SIZE, HANDLE_SIZE, QColor(255, 255, 255, 210)
-        )
+        # Floating dimension pill below (or inside bottom of) crop box
+        label_txt = f"{self.crop_size} × {self.crop_size} px"
+        pill_font = QFont()
+        pill_font.setPointSize(9)
+        pill_font.setBold(True)
+        p.setFont(pill_font)
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(label_txt) + 16
+        th = fm.height() + 8
+        px = max(ox + 4, min(cx + (cs - tw) // 2, ox + dw - tw - 4))
+        py = cy + cs + 8 if (cy + cs + th + 10) <= (oy + dh) else max(oy + 4, cy + cs - th - 8)
+        pill_rect = QRect(px, py, tw, th)
+        p.setPen(QPen(QColor(61, 174, 233, 140) if self._drag_mode else QColor(255, 255, 255, 45), 1))
+        p.setBrush(QColor(15, 18, 25, 215))
+        p.drawRoundedRect(pill_rect, 6, 6)
+        p.setPen(QColor("#e8eef8"))
+        p.drawText(pill_rect, Qt.AlignCenter, label_txt)
 
     # ── Hit tests ─────────────────────────────────────────────────────────────
 
-    def _in_resize_handle(self, wx: int, wy: int) -> bool:
+    def _hit_zone(self, wx: int, wy: int) -> str | None:
         cx, cy = self._img_to_w(self.crop_x, self.crop_y)
         _, _, scale, _, _ = self._display_params()
-        cs = int(self.crop_size * scale)
-        return (cx + cs - HANDLE_SIZE) <= wx <= (cx + cs) and (cy + cs - HANDLE_SIZE) <= wy <= (cy + cs)
-
-    def _in_crop(self, wx: int, wy: int) -> bool:
-        cx, cy = self._img_to_w(self.crop_x, self.crop_y)
-        _, _, scale, _, _ = self._display_params()
-        cs = int(self.crop_size * scale)
-        return cx <= wx <= cx + cs and cy <= wy <= cy + cs
+        cs = max(2, int(self.crop_size * scale))
+        corners = (
+            ("tl", cx, cy),
+            ("tr", cx + cs, cy),
+            ("bl", cx, cy + cs),
+            ("br", cx + cs, cy + cs),
+        )
+        for name, hx, hy in corners:
+            if abs(wx - hx) <= HANDLE_HIT and abs(wy - hy) <= HANDLE_HIT:
+                return name
+        if cx <= wx <= cx + cs and cy <= wy <= cy + cs:
+            return "move"
+        return None
 
     # ── Mouse events ──────────────────────────────────────────────────────────
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
             pos = event.pos()
-            if self._in_resize_handle(pos.x(), pos.y()):
-                self._drag_mode = "resize"
-            elif self._in_crop(pos.x(), pos.y()):
-                self._drag_mode = "move"
-            else:
-                self._drag_mode = None
+            zone = self._hit_zone(pos.x(), pos.y())
+            if zone is None:
                 return
+            self._drag_mode = zone
             self._drag_origin = pos
             self._drag_start = (self.crop_x, self.crop_y, self.crop_size)
+            self.update()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         pos = event.pos()
+        zone = self._drag_mode or self._hit_zone(pos.x(), pos.y())
+        if zone != self._hover_zone and self._drag_mode is None:
+            self._hover_zone = zone
+            self.update()
 
-        # Cursor shape
-        if self._in_resize_handle(pos.x(), pos.y()):
+        if zone in ("tl", "br"):
             self.setCursor(Qt.SizeFDiagCursor)
-        elif self._in_crop(pos.x(), pos.y()):
+        elif zone in ("tr", "bl"):
+            self.setCursor(Qt.SizeBDiagCursor)
+        elif zone == "move":
             self.setCursor(Qt.SizeAllCursor)
         else:
             self.setCursor(Qt.ArrowCursor)
@@ -340,28 +585,54 @@ class ImageCropWidget(QWidget):
         dx = (pos.x() - self._drag_origin.x()) / scale
         dy = (pos.y() - self._drag_origin.y()) / scale
         sx, sy, ss = self._drag_start
+        min_px = min(MIN_CROP_PX, self.iw, self.ih)
 
         if self._drag_mode == "move":
             self.crop_x = int(sx + dx)
             self.crop_y = int(sy + dy)
-        elif self._drag_mode == "resize":
+        elif self._drag_mode == "br":
             delta = dx if abs(dx) >= abs(dy) else dy
-            self.crop_size = int(ss + delta)
+            max_s = min(self.iw - sx, self.ih - sy)
+            self.crop_x, self.crop_y = sx, sy
+            self.crop_size = max(min_px, min(int(ss + delta), max_s))
+        elif self._drag_mode == "tl":
+            delta = -dx if abs(dx) >= abs(dy) else -dy
+            rx, by = sx + ss, sy + ss
+            max_s = min(rx, by)
+            new_s = max(min_px, min(int(ss + delta), max_s))
+            self.crop_size = new_s
+            self.crop_x = rx - new_s
+            self.crop_y = by - new_s
+        elif self._drag_mode == "tr":
+            delta = dx if abs(dx) >= abs(dy) else -dy
+            by = sy + ss
+            max_s = min(self.iw - sx, by)
+            new_s = max(min_px, min(int(ss + delta), max_s))
+            self.crop_size = new_s
+            self.crop_x = sx
+            self.crop_y = by - new_s
+        elif self._drag_mode == "bl":
+            delta = -dx if abs(dx) >= abs(dy) else dy
+            rx = sx + ss
+            max_s = min(rx, self.ih - sy)
+            new_s = max(min_px, min(int(ss + delta), max_s))
+            self.crop_size = new_s
+            self.crop_x = rx - new_s
+            self.crop_y = sy
 
-        self._clamp()
-        self.update()  # repaint (no PIL)
-        self.crop_changed.emit(self.crop_x, self.crop_y, self.crop_size)
-
-    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.LeftButton:
-            self._drag_mode = None
-
-    def wheelEvent(self, event) -> None:  # noqa: N802
-        step = max(4, self.crop_size // 20)
-        self.crop_size += step if event.angleDelta().y() > 0 else -step
         self._clamp()
         self.update()
         self.crop_changed.emit(self.crop_x, self.crop_y, self.crop_size)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self._drag_mode is not None:
+            self._drag_mode = None
+            self.update()
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        step = max(4, self.crop_size // 20)
+        new_size = self.crop_size + (step if event.angleDelta().y() > 0 else -step)
+        self.set_crop_size_centered(new_size)
 
     def keyPressEvent(self, event: QKeyEvent | None) -> None:  # noqa: N802
         if event is None:
@@ -377,9 +648,11 @@ class ImageCropWidget(QWidget):
         elif k == Qt.Key_Down:
             self.crop_y = min(self.ih - self.crop_size, self.crop_y + step)
         elif k in (Qt.Key_Plus, Qt.Key_Equal):
-            self.crop_size = min(min(self.iw, self.ih), self.crop_size + step * 4)
+            self.set_crop_size_centered(self.crop_size + step * 4)
+            return
         elif k == Qt.Key_Minus:
-            self.crop_size = max(MIN_CROP_PX, self.crop_size - step * 4)
+            self.set_crop_size_centered(self.crop_size - step * 4)
+            return
         else:
             event.ignore()
             super().keyPressEvent(event)
@@ -393,21 +666,26 @@ class ImageCropWidget(QWidget):
 
 
 class CropEditorWindow(QMainWindow):
-    """Main crop editor window.
+    """Main dark-studio crop editor window.
 
     result_crop is set on Save.
     _quit is set True when user clicks Quit (vs. Skip/close which leaves it False).
     """
 
-    def __init__(self, image_path: str, initial_crop: dict | None = None) -> None:
+    def __init__(
+        self,
+        image_path: str,
+        initial_crop: dict | None = None,
+        progress: tuple[int, int] | None = None,
+    ) -> None:
         super().__init__()
         self.result_crop: dict | None = None
         self._quit: bool = False
         self.image_path = image_path
+        self._progress = progress
 
         try:
             pil_image = Image.open(image_path)
-            # Warn but allow small images (they'll be upscaled on save)
             if pil_image.width < 64 or pil_image.height < 64:
                 QMessageBox.warning(
                     self,
@@ -441,111 +719,205 @@ class CropEditorWindow(QMainWindow):
             self._fast_src = pil_image.convert("RGBA")
             self._fast_scale = 1.0
 
-        self.setWindowTitle(f"Crop Editor — {Path(image_path).name}")
-        self.setMinimumSize(720, 480)
+        self.setStyleSheet(_STUDIO_QSS)
+        title_suffix = f" ({progress[0]}/{progress[1]})" if progress else ""
+        self.setWindowTitle(f"KDAM Studio — {Path(image_path).name}{title_suffix}")
+        self.setMinimumSize(840, 560)
+        self.resize(980, 650)
         self._build_ui(initial_crop)
 
     def _build_ui(self, initial_crop: dict | None) -> None:
         root = QWidget()
+        root.setObjectName("rootContainer")
         self.setCentralWidget(root)
-        layout = QHBoxLayout(root)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(10)
 
-        # ── Left: crop canvas ─────────────────────────────────────────────────
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(14, 14, 14, 14)
+        outer.setSpacing(12)
+
+        # ── Top header bar ────────────────────────────────────────────────────
+        header = QFrame()
+        header.setObjectName("headerBar")
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(14, 9, 14, 9)
+        hl.setSpacing(10)
+
+        p_obj = Path(self.image_path)
+        title_lbl = QLabel(p_obj.name)
+        title_lbl.setObjectName("fileTitle")
+        title_lbl.setToolTip(str(p_obj))
+        hl.addWidget(title_lbl)
+
+        iw, ih = self.pil_image.size
+        dims_badge = QLabel(f"{iw} × {ih} px")
+        dims_badge.setObjectName("metaBadge")
+        hl.addWidget(dims_badge)
+
+        hl.addStretch()
+
+        if self._progress is not None:
+            idx, total = self._progress
+            prog_badge = QLabel(f"Image {idx} of {total}")
+            prog_badge.setObjectName("progressBadge")
+            hl.addWidget(prog_badge)
+
+        outer.addWidget(header)
+
+        # ── Main split workspace: Canvas (left) + Studio Sidebar (right) ──────
+        body = QHBoxLayout()
+        body.setSpacing(12)
+
+        canvas_frame = QFrame()
+        canvas_frame.setObjectName("canvasFrame")
+        cf_layout = QVBoxLayout(canvas_frame)
+        cf_layout.setContentsMargins(6, 6, 6, 6)
         self.crop_widget = ImageCropWidget(self.pil_image, self._display_pm, initial_crop)
         self.crop_widget.crop_changed.connect(self._on_crop_changed)
-        layout.addWidget(self.crop_widget, stretch=1)
+        cf_layout.addWidget(self.crop_widget)
+        body.addWidget(canvas_frame, stretch=1)
 
-        # ── Right: sidebar ────────────────────────────────────────────────────
-        sidebar = QWidget()
-        sidebar.setFixedWidth(200)
+        # ── Right Studio Sidebar ──────────────────────────────────────────────
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebarCard")
+        sidebar.setFixedWidth(268)
         sb = QVBoxLayout(sidebar)
-        sb.setContentsMargins(4, 4, 4, 4)
-        sb.setSpacing(10)
+        sb.setContentsMargins(14, 14, 14, 14)
+        sb.setSpacing(12)
 
-        lbl = QLabel("Preview")
+        # Preview Card
+        preview_card = QFrame()
+        preview_card.setObjectName("innerPanel")
+        pc = QVBoxLayout(preview_card)
+        pc.setContentsMargins(12, 12, 12, 12)
+        pc.setSpacing(8)
+
+        lbl = QLabel("LOCK SCREEN PREVIEW")
+        lbl.setObjectName("sectionLabel")
         lbl.setAlignment(Qt.AlignCenter)
-        sb.addWidget(lbl)
+        pc.addWidget(lbl)
 
         self.preview = CirclePreview(self._fast_src, self._fast_scale, PREVIEW_SIZE)
         pw = QWidget()
         pl = QHBoxLayout(pw)
-        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setContentsMargins(0, 2, 0, 2)
         pl.addStretch()
         pl.addWidget(self.preview)
         pl.addStretch()
-        sb.addWidget(pw)
+        pc.addWidget(pw)
 
         self.coord_label = QLabel()
+        self.coord_label.setObjectName("coordPill")
         self.coord_label.setAlignment(Qt.AlignCenter)
-        self.coord_label.setStyleSheet("color: #888; font-size: 11px;")
-        sb.addWidget(self.coord_label)
+        pc.addWidget(self.coord_label)
+        sb.addWidget(preview_card)
 
+        # Crop Size Slider + Quick Alignment Card
+        ctrl_card = QFrame()
+        ctrl_card.setObjectName("innerPanel")
+        cc = QVBoxLayout(ctrl_card)
+        cc.setContentsMargins(12, 10, 12, 10)
+        cc.setSpacing(8)
+
+        size_hdr = QLabel("CROP FRAME")
+        size_hdr.setObjectName("sectionLabel")
+        cc.addWidget(size_hdr)
+
+        min_px = min(MIN_CROP_PX, iw, ih)
+        max_px = max(min_px, min(iw, ih))
+        self.size_slider = QSlider(Qt.Horizontal)
+        self.size_slider.setMinimum(min_px)
+        self.size_slider.setMaximum(max_px)
+        self.size_slider.setValue(self.crop_widget.crop_size)
+        self.size_slider.setToolTip("Adjust square crop size")
+        self.size_slider.valueChanged.connect(self._on_slider_changed)
+        cc.addWidget(self.size_slider)
+
+        quick_row = QHBoxLayout()
+        quick_row.setSpacing(8)
+        center_btn = QPushButton("⌖  Center")
+        center_btn.setToolTip("Center the crop frame while keeping its current size")
+        center_btn.clicked.connect(self.crop_widget.center_keep_size)
+        quick_row.addWidget(center_btn)
+
+        reset_btn = QPushButton("⤢  Max Fit")
+        reset_btn.setToolTip("Expand and re-center the crop frame to maximum square")
+        reset_btn.clicked.connect(self.crop_widget.reset_centered)
+        quick_row.addWidget(reset_btn)
+        cc.addLayout(quick_row)
+        sb.addWidget(ctrl_card)
+
+        # Shortcuts card
+        help_card = QFrame()
+        help_card.setObjectName("innerPanel")
+        hc = QVBoxLayout(help_card)
+        hc.setContentsMargins(12, 9, 12, 9)
+        hc.setSpacing(4)
+        help_hdr = QLabel("CONTROLS")
+        help_hdr.setObjectName("sectionLabel")
+        hc.addWidget(help_hdr)
         help_lbl = QLabel(
-            "<b>Controls</b><br>"
-            "Drag inside → move<br>"
-            "Drag ◼ corner → resize<br>"
-            "Scroll wheel → resize<br>"
-            "← ↑ → ↓ → nudge 1 px<br>"
-            "Shift + arrows → 10 px<br>"
-            "+ / − → resize"
+            "Drag box → move  •  Corners → resize<br>"
+            "Scroll / + − → zoom  •  Arrows → nudge<br>"
+            "Enter → save  •  Esc → skip"
         )
-        help_lbl.setStyleSheet("color: #777; font-size: 11px;")
+        help_lbl.setObjectName("shortcutText")
         help_lbl.setWordWrap(True)
-        sb.addWidget(help_lbl)
+        hc.addWidget(help_lbl)
+        sb.addWidget(help_card)
 
         sb.addStretch()
 
-        # ── Buttons ───────────────────────────────────────────────────────────
+        # Primary & secondary actions
         save_btn = QPushButton("✓  Save Crop")
+        save_btn.setObjectName("saveBtn")
         save_btn.setDefault(True)
-        save_btn.setToolTip("Save this crop and continue")
+        save_btn.setToolTip("Save this crop and continue (Enter)")
         save_btn.clicked.connect(self._save)
         sb.addWidget(save_btn)
 
-        reset_btn = QPushButton("↺  Reset Frame")
-        reset_btn.setToolTip("Re-centre the crop square to the middle of the image")
-        reset_btn.clicked.connect(self._reset_crop)
-        sb.addWidget(reset_btn)
-
+        sec_row = QHBoxLayout()
+        sec_row.setSpacing(8)
         skip_btn = QPushButton("→  Skip")
-        skip_btn.setToolTip("Skip this image and go to the next one")
+        skip_btn.setToolTip("Skip this image and keep it unconfigured (Esc)")
         skip_btn.clicked.connect(self._skip)
-        sb.addWidget(skip_btn)
+        sec_row.addWidget(skip_btn, stretch=1)
 
         quit_btn = QPushButton("✕  Quit")
-        quit_btn.setToolTip("Stop configure-all and exit the editor")
-        quit_btn.setStyleSheet("color: #c66;")
+        quit_btn.setObjectName("quitBtn")
+        quit_btn.setToolTip("Stop batch configuration and exit")
         quit_btn.clicked.connect(self._quit_editor)
-        sb.addWidget(quit_btn)
+        sec_row.addWidget(quit_btn, stretch=1)
+        sb.addLayout(sec_row)
 
-        layout.addWidget(sidebar)
+        body.addWidget(sidebar)
+        outer.addLayout(body, stretch=1)
 
-        # Trigger first preview
+        # Trigger initial preview + slider sync
         self._on_crop_changed(
             self.crop_widget.crop_x,
             self.crop_widget.crop_y,
             self.crop_widget.crop_size,
         )
 
+    def _on_slider_changed(self, value: int) -> None:
+        if value != self.crop_widget.crop_size:
+            self.crop_widget.set_crop_size_centered(value)
+
     def _on_crop_changed(self, x: int, y: int, size: int) -> None:
         self.preview.update_crop({"x": x, "y": y, "size": size})
-        self.coord_label.setText(f"x={x}  y={y}\n{size} × {size} px")
+        self.coord_label.setText(f"x={x}  y={y}  •  {size}×{size} px")
+        if hasattr(self, "size_slider") and self.size_slider.value() != size:
+            self.size_slider.blockSignals(True)
+            self.size_slider.setValue(size)
+            self.size_slider.blockSignals(False)
 
     def _save(self) -> None:
         self.result_crop = self.crop_widget.get_crop()
         self.close()
 
     def _reset_crop(self) -> None:
-        """Re-centre the crop square to the middle of the image."""
-        w = self.crop_widget
-        w.crop_size = min(w.iw, w.ih)
-        w.crop_x = (w.iw - w.crop_size) // 2
-        w.crop_y = (w.ih - w.crop_size) // 2
-        w._clamp()
-        w.update()
-        w.crop_changed.emit(w.crop_x, w.crop_y, w.crop_size)
+        """Re-centre and maximize the crop square (kept for compatibility)."""
+        self.crop_widget.reset_centered()
 
     def _skip(self) -> None:
         """Skip this image — result_crop stays None, _quit stays False."""
@@ -573,7 +945,11 @@ class CropEditorWindow(QMainWindow):
 _msg_handler_installed = False
 
 
-def open_crop_editor(image_path: str, initial_crop: dict | None = None) -> dict[str, int] | EditorQuit | None:
+def open_crop_editor(
+    image_path: str,
+    initial_crop: dict | None = None,
+    progress: tuple[int, int] | None = None,
+) -> dict[str, int] | EditorQuit | None:
     """Open the crop editor and block until the user saves, skips, or quits.
 
     Returns:
@@ -596,10 +972,7 @@ def open_crop_editor(image_path: str, initial_crop: dict | None = None) -> dict[
 
     app = QApplication.instance() or QApplication(sys.argv)
 
-    window = CropEditorWindow(image_path, initial_crop)
-    # Connect window close → app.quit so exec_() exits cleanly every call.
-    # Qt.UniqueConnection prevents duplicate slots accumulating across repeated
-    # open_crop_editor() calls (e.g. configure-all over 50 images).
+    window = CropEditorWindow(image_path, initial_crop, progress=progress)
     from PyQt5.QtCore import Qt
 
     window.destroyed.connect(app.quit, Qt.UniqueConnection)  # type: ignore[attr-defined,call-arg]

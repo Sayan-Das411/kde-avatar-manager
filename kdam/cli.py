@@ -592,7 +592,8 @@ def add(paths: tuple[Path, ...], no_editor: bool) -> None:
             console.print("[cyan]Opening crop editor …[/cyan]")
 
         initial = entry.crop.__dict__ if entry.crop else None
-        crop = open_crop_editor(abs_path, initial)
+        batch_prog = (i, len(paths)) if len(paths) > 1 else None
+        crop = open_crop_editor(abs_path, initial, progress=batch_prog)
 
         if not isinstance(crop, dict):
             console.print(f"[dim]Skipped: {path.name}[/dim]")
@@ -967,7 +968,12 @@ def configure(paths: tuple[str, ...]) -> None:
             if len(target_paths) > 1:
                 console.print(f"\n[bold][{i}/{len(target_paths)}][/bold] {Path(path).name}")
             entry = db.get(path) or ImageEntry()
-            crop = open_crop_editor(path, entry.crop.__dict__ if entry.crop else None)
+            batch_prog = (i, len(target_paths)) if len(target_paths) > 1 else None
+            crop = open_crop_editor(
+                path,
+                entry.crop.__dict__ if entry.crop else None,
+                progress=batch_prog,
+            )
             if not isinstance(crop, dict):
                 console.print(f"  [dim]Skipped {Path(path).name}.[/dim]")
                 continue
@@ -1034,7 +1040,11 @@ def configure_all() -> None:
 
     for i, (path, entry) in enumerate(pending, 1):
         console.print(f"[bold][{i}/{len(pending)}][/bold] {Path(path).name}")
-        crop = open_crop_editor(path, entry.crop.__dict__ if entry.crop else None)
+        crop = open_crop_editor(
+            path,
+            entry.crop.__dict__ if entry.crop else None,
+            progress=(i, len(pending)),
+        )
         if crop is EDITOR_QUIT:
             console.print("  [dim]Quit — stopping.[/dim]")
             break

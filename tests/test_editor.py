@@ -241,6 +241,28 @@ class TestOpenCropEditor:
 
             assert result == {"x": 10, "y": 20, "size": 80}
 
+    def test_passes_optional_progress_to_window(self, tmp_path):
+        """open_crop_editor must forward optional batch progress tuple to CropEditorWindow."""
+        img = _make_png(tmp_path / "img.png")
+        qt_mocks = self._make_mock_qt()
+
+        with patch.dict(sys.modules, qt_mocks):
+            import importlib
+
+            import kdam.editor as ed
+
+            importlib.reload(ed)
+
+            mock_window = MagicMock()
+            mock_window._quit = False
+            mock_window.result_crop = {"x": 0, "y": 0, "size": 64}
+
+            with patch.object(ed, "CropEditorWindow", return_value=mock_window) as win_cls:
+                result = ed.open_crop_editor(str(img), progress=(3, 12))
+
+            assert result == {"x": 0, "y": 0, "size": 64}
+            assert win_cls.call_args.kwargs.get("progress") == (3, 12)
+
 
 # ── keyPressEvent None safety ─────────────────────────────────────────────────
 
