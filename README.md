@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform: KDE Plasma](https://img.shields.io/badge/platform-KDE%20Plasma-blue.svg)](https://kde.org/plasma-desktop/)
 
-Auto-rotate your **KDE Plasma / KDE Neon** user avatar on a configurable schedule, with a built-in crop editor, directory scanning, systemd timer persistence, freeze/unfreeze support, panic fallback isolation, and a keyboard-shortcut–friendly toggle.
+Auto-rotate your **KDE Plasma / KDE Neon** user avatar on a configurable schedule, with a dark-studio customizable crop editor, visual duplicate detection, directory scanning, systemd timer persistence, freeze/unfreeze support, panic fallback isolation, and a keyboard-shortcut–friendly toggle.
 
 ---
 
@@ -19,7 +19,8 @@ Auto-rotate your **KDE Plasma / KDE Neon** user avatar on a configurable schedul
 6. [Core Concepts](#core-concepts)
    - [Scanned Directories](#scanned-directories)
    - [Image Registry & Status](#image-registry--status)
-   - [Crop Editor & Controls](#crop-editor--controls)
+   - [Crop Editor, Controls & Themes](#crop-editor-controls--themes)
+   - [Visual Duplicate Detection (`kdam dedup`)](#visual-duplicate-detection-kdam-dedup)
    - [The Active Rotation Pool vs. Panic Image](#the-active-rotation-pool-vs-panic-image)
    - [Rotation Orders](#rotation-orders)
    - [Freezing & Pausing](#freezing--pausing)
@@ -43,8 +44,9 @@ For an in-depth technical analysis, system boundaries, sequence diagrams, select
 
 ## Features
 
-- 🖼 **Interactive Crop Editor** — Drag a square, scroll wheel to resize, arrow keys to nudge, and live circular preview matching KDE's lock/login screen.
-- 📁 **Multi-Directory Scanning** — Add one or more source folders; set recursive or non-recursive per folder; suspend/resume entire directories at once.
+- 🖼 **Studio Crop Editor (`PyQt5`)** — Smooth 4-corner L-bracket resizing, custom Apple Liquid Glass pill slider with animated tracking, `Center` / `Max Fit` quick actions, batch `Image X of Y` badge, live circular KDE preview, and live-customizable presets (`Obsidian`, `Midnight`, `Amethyst`, `Emerald`, `Amber`, `Daylight`) plus per-component color overrides.
+- 🔍 **Visual Duplicate Detection (`kdam dedup`)** — 3-stage hybrid pipeline (BLAKE2b exact digest + 10-view perceptual dHash/pHash SQLite WAL cache with optional C POPCNT accelerator + OpenCV ORB/RANSAC geometric verification) catches exact copies, re-encodes, flips, and side-cropped photos of the same pose while keeping genuinely different photos separate. Supports registered libraries, external directories with depth limits, wildcards, interactive resolution, and pair whitelisting.
+- 📁 **Multi-Directory Scanning & Relinking** — Add one or more source folders (`recursive` or flat), suspend/resume whole folders at once, and cleanly relink moved files with `kdam resync`.
 - ⏰ **Flexible Scheduling Modes** — `daily` (midnight), `interval` (clock-aligned hours or custom durations like `6h`, `45m`, `12d 13h 52m`), `times` (specific clock times like `08:30, 14:00`), `weekly` (chosen day of week), and `monthly` (1st of month).
 - ❄ **Freeze / Pause Rotation** — Temporarily lock your avatar indefinitely or for an exact duration (e.g. `3d`, `12h`, `1w`), with an optional specific picture of your choice.
 - 🔀 **Five Selection Orders** — `random` (anti-consecutive), `lru` (Least Recently Used dynamic anti-starvation pool), `deck` (shuffle-bag cycle where every card is shown once before repeating), `sequential` (deterministic cycle), and `weighted` (frequency by weight).
@@ -135,21 +137,35 @@ kdam status
 - `○` **Disabled (Dim)**: Configured, but temporarily disabled from rotation via `kdam disable-image`.
 - `⚠` **Missing / Stale (Red)**: The original image file was moved or deleted from disk.
 
-### Crop Editor & Controls
-When configuring an image, the interactive crop editor opens:
-- **Left Canvas**: Full image view with dark mask and rule-of-thirds grid.
-- **Right Panel**: Real-time circular avatar preview matching KDE.
+### Crop Editor, Controls & Themes
+When configuring an image, the PyQt5 dark-studio crop editor opens:
+- **Top Header**: Filename, image pixel resolution badge, **`🎨 Theme`** live appearance customizer button, and batch progress pill (`Image X of Y`) during multi-image runs.
+- **Left Canvas**: Full image view with dim outer scrim, rule-of-thirds grid, circular KDE avatar guide mask, 4 corner L-bracket handles, and floating crop dimension badge.
+- **Right Sidebar**: Real-time circular avatar preview matching KDE, live coordinate badge, smooth Apple Liquid Glass `Crop Frame` slider + `Center` / `Max Fit` buttons, and action controls.
 
 | Action | Control |
 |---|---|
 | Move crop square | Click & drag inside the square |
-| Resize crop square | Drag the bottom-right white handle ◼ |
-| Zoom / Resize | Mouse scroll wheel (±5% steps) or `+` / `–` keys |
+| Resize crop square | Drag any of the 4 corner L-brackets (`tl`, `tr`, `bl`, `br`) |
+| Zoom / Resize smoothly | Scroll wheel (±5%), `+` / `–` keys, or drag the Liquid Glass `Crop Frame` slider |
+| Center / Expand | Click **Center** or **Max Fit** |
 | Micro-nudge (1 px) | Arrow keys (`←` `↑` `→` `↓`) |
 | Fast-nudge (10 px) | `Shift` + Arrow keys |
+| Customize theme & colors | Click **🎨 Theme** in the header bar (saved to `config.json`) |
 | Save & Apply | Click **Save Crop** or press `Enter` |
 | Skip Image | Click **Skip** or press `Esc` |
 | Quit Editor | Click **Quit** |
+
+Built-in editor presets: `obsidian` (default), `midnight`, `amethyst`, `emerald`, `amber`, and `daylight` (light theme). Every individual component color (window background, cards, panels, borders, primary/secondary accents, text, danger button, crop frame border, corner handles, circular guide, scrim, and gridlines) can also be customized live via `🎨 Theme` or via `kdam config set editor.color.<part> <#hex>`.
+
+### Visual Duplicate Detection (`kdam dedup`)
+As image libraries grow, `kdam dedup` identifies both exact copies and visually matching near-duplicates (e.g. different crops from the sides, re-saves, scaled copies, or mirrored images of the exact same shot) while keeping distinct photos of the same person separate:
+- **3-Stage Verification Pipeline**:
+  1. File size + BLAKE2b byte digest (`exact`).
+  2. Multi-view perceptual hashing (10 crops/views of 64-bit dHash & pHash cached in `~/.kde-avatar-manager/dedup.db`, accelerated via optional native `-mpopcnt` C module `~/.kde-avatar-manager/_dedup_accel.so` + NumPy Multi-Index Hashing).
+  3. OpenCV ORB feature matching + RANSAC affine verification + aligned normalized cross-correlation & gradient correlation (`--sensitivity strict | balanced | relaxed`).
+- Works on all `kdam`-registered images by default, or on specific paths, external folders (`-d <dir> --depth N`), and shell/wildcard globs (`"*.jpg"`) without registering them.
+- Supports live Rich multi-stage progress bars, automatic keeper selection (`configured`, `highest-res`, `largest`, `newest`, `oldest`, `first`), interactive review (`-i`), pair whitelisting (`kdam dedup ignore`), and JSON output (`--json`).
 
 ### The Active Rotation Pool vs. Panic Image
 - **Panic Image Isolation**: You can keep your panic/default image inside the exact same folder as your rotating avatars. As long as it is designated via `kdam panic set`, it is **strictly excluded** from the normal rotation pool.
@@ -211,8 +227,26 @@ kdam remove <image> --delete-file      # Remove image from manager AND delete fr
 kdam enable-image <image>              # Enable an image for rotation
 kdam disable-image <image>             # Exclude an image from rotation without removing
 kdam weight <image> <value>            # Set selection weight for weighted order (e.g. 2.5)
+kdam resync                            # Relink registry entries after moving files on disk
 ```
 *(Note: `<image>` arguments accept exact filenames like `photo.jpg`, folder fragments like `Avatars/photo.jpg`, or full paths. If the same filename exists in multiple directories, `kdam` prompts you interactively to choose).*
+
+### Duplicate Detection (`kdam dedup`)
+```bash
+kdam dedup                             # Check all images registered in kdam
+kdam dedup -d <dir> [--depth N]        # Check specific/external dir(s) up to N levels deep
+kdam dedup <dir1> <dir2>               # Compare unrelated folders without registering them
+kdam dedup <paths_or_globs...>         # Compare specific images or wildcards (e.g. "*.jpg")
+kdam dedup -s balanced                 # Match strictness: strict | balanced | relaxed
+kdam dedup --exact-only                # Check exact BLAKE2b byte duplicates only
+kdam dedup -i                          # Interactive group resolution (keep/disable/remove/delete/ignore)
+kdam dedup --disable-dupes [--keep highest-res] [--dry-run]
+kdam dedup ignore <img1> <img2>        # Whitelist a pair so it is never reported again
+kdam dedup unignore <img1> <img2>      # Remove a pair from the whitelist
+kdam dedup ignored                     # List all whitelisted pairs
+kdam dedup stats                       # Show dedup cache & ignored-pair statistics
+kdam dedup prune                       # Prune deleted files from dedup.db cache
+```
 
 ### Immediate Avatar Actions & Freezing
 ```bash
@@ -267,6 +301,7 @@ kdam config show                       # Print raw config.json
 kdam config set rotation.mode daily    # Rotate daily at midnight (default)
 kdam config set rotation.mode interval # Rotate on interval (e.g. 6h, 45m, 12d 13h 52m)
 kdam config set rotation.interval 6h   # Flexible interval duration
+kdam config set rotation.start_hour 0  # Anchor hour 0-23 for clock-aligned intervals
 kdam config set rotation.mode times    # Rotate at specific times of day
 kdam config set rotation.times "08:30, 14:00, 21:15"
 kdam config set rotation.mode weekly   # Rotate weekly on specific day
@@ -274,6 +309,9 @@ kdam config set rotation.weekday sun   # mon | tue | wed | thu | fri | sat | sun
 kdam config set rotation.mode monthly  # Rotate on the 1st of every month
 kdam config set rotation.order lru     # Order: random | lru | deck | sequential | weighted
 kdam config set rotation.lru_pool_size default # default (dynamic 15%) or integer K
+kdam config set editor.theme obsidian  # Preset: obsidian | midnight | amethyst | emerald | amber | daylight
+kdam config set editor.color.accent "#ff4d6d"  # Override any editor color component (or 'reset')
+kdam config set editor.colors reset    # Clear all custom editor color overrides
 ```
 
 ### Backup & System Migration
@@ -336,8 +374,10 @@ All runtime data is strictly isolated in standard user directories:
 
 ```
 ~/.kde-avatar-manager/
-├── config.json                 # Rotation schedule, panic config, and state
+├── config.json                 # Rotation schedule, panic config, editor theme, and state
 ├── images.json                 # Registry of all discovered images and crop coordinates
+├── dedup.db                    # SQLite WAL perceptual hash cache & ignored-pairs whitelist
+├── _dedup_accel.so             # Optional compiled C POPCNT accelerator (auto-built via gcc)
 ├── backup.png                  # Automatic snapshot of your system avatar before kdam was used
 ├── venv/                       # Isolated Python virtual environment
 ├── processed/                  # Working directory for 256×256 avatars
@@ -377,40 +417,47 @@ cd kde-avatar-manager
 
 Tests are isolated — they never touch your live `~/.kde-avatar-manager/` data. A session-level fixture snapshots and restores your `config.json`, `images.json`, `backup.png`, and `processed/` before and after every test run.
 
-### Type Checking (mypy)
+### Type Checking & Linting (`mypy` & `ruff`)
 
 ```bash
 pip install -e ".[typecheck]"
 mypy kdam/ --ignore-missing-imports
+ruff check kdam/ tests/
+ruff format --check kdam/ tests/
 ```
 
-mypy is configured in `pyproject.toml` under `[tool.mypy]`. C-extension modules (`dbus-python`, `PyQt5`) are excluded from strict checks via `ignore_missing_imports = true`.
+mypy is configured in `pyproject.toml` under `[tool.mypy]`. C-extension modules (`dbus-python`, `PyQt5`) are handled via `ignore_missing_imports = true`.
 
 ### CI (GitHub Actions)
 
-The workflow at `.github/workflows/ci.yml` runs on every push and pull request:
-- **Tests** on Python 3.11 and 3.12 (Ubuntu latest)
-- **Type check** with mypy on Python 3.12
+The workflow at `.github/workflows/ci.yml` runs on every push and pull request to `main`:
+- **Tests** (`xvfb-run -a python -m pytest`) on Python `3.11`, `3.12`, and `3.13` (Ubuntu latest)
+- **Type check** with `mypy` on Python `3.11`
+- **Lint & format** check with `ruff check` and `ruff format --check`
 
 ### Project Structure
 
 ```
 kdam/
 ├── __init__.py        # Version string
+├── __main__.py        # `python -m kdam` entry point
 ├── _cli_shared.py     # Shared CLI helpers (console, systemd utils, completions)
+├── _dedup_accel.c     # Optional fast POPCNT Multi-Index Hashing C helper
+├── backup.py          # Backup archive creation, inspection, and restore
 ├── cli.py             # Root CLI group + all leaf commands
-├── cli_panic.py       # `panic` subgroup (reset, set, edit, snapshot, show)
-├── cli_dirs.py        # `dirs` subgroup (list, add, remove, toggle, edit, suspend, resume)
-├── cli_config.py      # `config` subgroup (show, set)
 ├── cli_backup.py      # `backup` subgroup (create, info, restore)
-├── config.py          # Config dataclasses, load/save, AVATAR_SIZE constant
+├── cli_config.py      # `config` subgroup (show, set)
+├── cli_dedup.py       # `dedup` subgroup (scan, ignore, unignore, ignored, stats, prune)
+├── cli_dirs.py        # `dirs` subgroup (list, add, remove, toggle, edit, suspend, resume)
+├── cli_panic.py       # `panic` subgroup (reset, set, edit, snapshot, show)
+├── config.py          # Config & EditorConfig dataclasses, themes, load/save, constants
 ├── db.py              # ImageDB — JSON-backed registry of discovered images
-├── editor.py          # PyQt5 crop editor (interactive GUI)
+├── dedup.py           # 3-stage visual duplicate & crop-invariant matching engine
+├── editor.py          # PyQt5 studio crop editor (Liquid Glass slider, themes, live preview)
 ├── kde.py             # D-Bus interface to KDE AccountsService
 ├── notify.py          # Fire-and-forget desktop notifications
 ├── rotator.py         # Image selection + processing + rotation logic
-├── scanner.py         # Directory walking + image validation
-└── backup.py          # Backup archive creation, inspection, and restore
+└── scanner.py         # Directory walking + image validation
 ```
 
 ---

@@ -1,7 +1,7 @@
 # KDAM — KDE Avatar Manager: Full Architecture
 
 > [!NOTE]
-> KDAM (`kde-avatar-manager`) is a Python CLI tool that auto-rotates KDE Plasma user avatars on a configurable schedule, with an interactive crop editor, systemd timer integration, panic/safe-image support, and a portable backup system.
+> KDAM (`kde-avatar-manager`) is a Python CLI tool that auto-rotates KDE Plasma user avatars on a configurable schedule, with a themeable dark-studio PyQt5 crop editor, 3-stage visual duplicate detection (`kdam dedup`), systemd timer integration, panic/safe-image support, and a portable backup system.
 
 ---
 
@@ -26,6 +26,7 @@
    - [cli_dirs.py — Dirs Sub-group](#413-cli_dirspy--dirs-sub-group)
    - [cli_panic.py — Panic Sub-group](#414-cli_panicpy--panic-sub-group)
    - [cli_backup.py — Backup Sub-group](#415-cli_backuppy--backup-sub-group)
+   - [cli_dedup.py & dedup.py — Visual Duplicate Detection](#416-cli_deduppy--deduppy--visual-duplicate-detection)
 5. [Data Model](#5-data-model)
 6. [Data Flow Diagrams](#6-data-flow-diagrams)
    - [Normal Rotation Cycle](#61-normal-rotation-cycle)
@@ -73,17 +74,20 @@ kde-avatar-manager/
 ├── kdam/                       # Main Python package
 │   ├── __init__.py             # Version & author
 │   ├── __main__.py             # `python -m kdam` entrypoint
-│   ├── cli.py                  # Root Click group + all leaf commands (~1922 lines)
+│   ├── cli.py                  # Root Click group + all leaf commands
 │   ├── _cli_shared.py          # Shared helpers, constants, systemd utilities
 │   ├── cli_config.py           # `kdam config` sub-group
 │   ├── cli_dirs.py             # `kdam dirs` sub-group
 │   ├── cli_panic.py            # `kdam panic` sub-group
 │   ├── cli_backup.py           # `kdam backup` sub-group
-│   ├── config.py               # Config dataclasses + atomic I/O
+│   ├── cli_dedup.py            # `kdam dedup` sub-group + Rich live progress UI
+│   ├── config.py               # Config/EditorConfig dataclasses, themes, atomic I/O
 │   ├── db.py                   # ImageDB (JSON image registry)
 │   ├── scanner.py              # Directory scanner / image discovery
 │   ├── rotator.py              # Rotation engine + image processing
-│   ├── editor.py               # PyQt5 interactive crop editor
+│   ├── editor.py               # PyQt5 studio crop editor (Liquid Glass slider, themes)
+│   ├── dedup.py                # 3-stage duplicate detection + SQLite WAL index
+│   ├── _dedup_accel.c          # Optional native POPCNT MIH accelerator
 │   ├── kde.py                  # D-Bus / AccountsService interface
 │   ├── notify.py               # notify-send desktop notifications
 │   └── backup.py               # Backup/restore (.tar.gz)
@@ -96,6 +100,7 @@ kde-avatar-manager/
 │   ├── test_config.py
 │   ├── test_db.py
 │   ├── test_dbus_integration.py
+│   ├── test_dedup.py
 │   ├── test_e2e.py
 │   ├── test_editor.py
 │   ├── test_fuzz_and_smoke.py
@@ -122,17 +127,18 @@ kde-avatar-manager/
 flowchart TD
     USER["👤 User"]
     CLI["CLI Layer\n(kdam binary)"]
-    CFG["config.py\nConfig + State"]
+    CFG["config.py\nConfig + State + Editor"]
     DB["db.py\nImage Registry"]
     SCN["scanner.py\nDirectory Walker"]
     ROT["rotator.py\nRotation Engine"]
-    EDT["editor.py\nCrop Editor (PyQt5)"]
+    EDT["editor.py\nStudio Crop Editor (PyQt5)"]
+    DED["dedup.py\nVisual Dedup Engine"]
     KDE["kde.py\nD-Bus Bridge"]
     NTF["notify.py\nDesktop Notifications"]
     BCK["backup.py\nBackup / Restore"]
     SYS["systemd\n~/.config/systemd/user/"]
     ACC["AccountsService\n(org.freedesktop.Accounts)"]
-    PIL["Pillow\nImage Processing"]
+    PIL["Pillow / OpenCV / NumPy\nImage Processing"]
     FS["Filesystem\n~/.kde-avatar-manager/"]
 
     USER -->|"kdam <command>"| CLI
@@ -141,6 +147,7 @@ flowchart TD
     CLI -->|triggers| SCN
     CLI -->|triggers| ROT
     CLI -->|opens| EDT
+    CLI -->|triggers| DED
     CLI -->|invokes| BCK
     CLI -->|systemctl --user| SYS
 
@@ -154,7 +161,12 @@ flowchart TD
     ROT -->|saves state| CFG
 
     EDT -->|reads/writes crop| DB
-    EDT -->|PIL preview| PIL
+    EDT -->|reads/saves theme| CFG
+    EDT -->|load/preview| PIL
+
+    DED -->|reads registered/dirs| DB
+    DED -->|SQLite WAL cache| FS
+    DED -->|hashes + RANSAC| PIL
 
     KDE -->|D-Bus SetIconFile| ACC
     BCK -->|reads| CFG
@@ -190,11 +202,14 @@ flowchart TD
 | `CONFIG_DIR` | `~/.kde-avatar-manager/` |
 | `CONFIG_FILE` | `~/.kde-avatar-manager/config.json` |
 | `IMAGES_FILE` | `~/.kde-avatar-manager/images.json` |
+| `DEDUP_DB_FILE` | `~/.kde-avatar-manager/dedup.db` |
 | `PROCESSED_DIR` | `~/.kde-avatar-manager/processed/` |
 | `BACKUP_FILE` | `~/.kde-avatar-manager/backup.png` |
 | `LOGS_DIR` | `~/.kde-avatar-manager/logs/` |
 | `LOG_FILE` | `~/.kde-avatar-manager/logs/rotation.log` |
 | `AVATAR_SIZE` | `256` px |
+| `EDITOR_THEMES` | Built-in presets (`obsidian`, `midnight`, `amethyst`, `emerald`, `amber`, `daylight`) |
+| `EDITOR_COLOR_KEYS` | 15 customizable UI/overlay component tokens |
 
 #### Dataclasses
 
@@ -205,6 +220,7 @@ classDiagram
         +List~Directory~ directories
         +PanicConfig panic
         +State state
+        +EditorConfig editor
         +to_dict()
         +from_dict()
     }
@@ -236,11 +252,16 @@ classDiagram
         +str|None frozen_until
         +List~str~ deck
     }
+    class EditorConfig {
+        +str theme
+        +dict~str,str~ colors
+    }
 
     Config --> RotationConfig
     Config --> Directory
     Config --> PanicConfig
     Config --> State
+    Config --> EditorConfig
 ```
 
 #### Key Functions
@@ -374,7 +395,7 @@ A 1-hour cooldown (`_ERROR_NOTIFY_COOLDOWN_SECS = 3600`) persisted to `~/.kde-av
 
 ### 4.6 [`editor.py`](kdam/editor.py) — Crop Editor (PyQt5)
 
-**Responsibility:** Interactive GUI for selecting a square crop region from a source image.
+**Responsibility:** Themeable dark-studio PyQt5 GUI for selecting a square crop region with 4-corner L-bracket resizing, circular KDE preview, smooth Liquid Glass pill slider, and live component color customization.
 
 #### Architecture
 
@@ -383,9 +404,14 @@ classDiagram
     class CropEditorWindow {
         +dict|None result_crop
         +bool _quit
+        -str _theme
+        -dict _custom_colors
+        -dict _palette
         -QPixmap _display_pm
         -Image _fast_src
         -float _fast_scale
+        +_apply_appearance(theme, colors, persist)
+        +_open_theme_customizer()
         +_save()
         +_skip()
         +_quit_editor()
@@ -399,11 +425,15 @@ classDiagram
         +int crop_size
         +Signal crop_changed
         -str|None _drag_mode
+        -tuple|None _vis_crop
+        -QPixmap|None _scaled_pm
         +get_crop() dict
+        +set_palette(palette)
+        -_get_scaled_pixmap(dw, dh)
+        -_crop_dirty_rect(vx, vy, vs)
         -_clamp()
         -_display_params()
-        -_in_resize_handle()
-        -_in_crop()
+        -_hit_zone(wx, wy)
         +paintEvent()
         +mousePressEvent()
         +mouseMoveEvent()
@@ -411,25 +441,46 @@ classDiagram
         +keyPressEvent()
     }
     class CirclePreview {
-        -Image _fast_src
-        -float _fast_scale
-        -QTimer _timer
+        -QPixmap _src_pm
+        -QRect _src_rect
+        -dict _palette
         +update_crop(crop)
-        -_flush()
+        +set_palette(palette)
         +paintEvent()
+    }
+    class LiquidGlassSlider {
+        +Signal valueChanged
+        -int _value
+        -float _visual_value
+        -QTimer _anim_timer
+        +setValue(value, animate)
+        +snap_visual()
+        +set_palette(palette)
+        -_on_anim_tick()
+        +paintEvent()
+    }
+    class ThemeStudioDialog {
+        +selected_appearance()
+        -_select_preset(key)
+        -_pick_color(key, title)
+        -_reset_overrides()
     }
 
     CropEditorWindow --> ImageCropWidget
     CropEditorWindow --> CirclePreview
+    CropEditorWindow --> LiquidGlassSlider
+    CropEditorWindow --> ThemeStudioDialog
 ```
 
-#### Performance Design
+#### Performance & Interaction Design
 
-| Optimization | Detail |
+| Optimization / Feature | Detail |
 |---|---|
-| Display pixmap pre-scaling | Source downscaled once to ≤1800px at load; `paintEvent` never touches PIL during drag |
-| Fast preview source | Separate ≤800px PIL copy for cheap cropping in `CirclePreview` |
-| Preview throttling | `QTimer` at 33ms (~30fps) caps PIL work during rapid mouse moves |
+| Display pixmap pre-scaling & DPR cache | Source downscaled once to ≤1800px at load; `_get_scaled_pixmap()` caches widget-size + HiDPI scaled copy so drag frames never rescale |
+| Zero-PIL live preview | `CirclePreview` converts ≤800px source to `_src_pm` once and blits `_src_rect` directly inside a circular clip path |
+| Opaque dirty-rect canvas painting | `Qt.WA_OpaquePaintEvent` avoids parent QSS repaints; drag updates paint only the union dirty rect via 4 scrim `QRectF`s + `OddEvenFill` corner mask |
+| Jump-free drag & smooth slider | Subpixel `_vis_crop` float tracking + continuous `_corner_delta(u, v)` on all 4 corners + 60 fps (`16ms`) `_smooth_slider_step()` animation on `LiquidGlassSlider` |
+| Dynamic theming | `resolve_editor_palette()` + `_build_studio_qss()` + `ThemeStudioDialog` update QSS and custom QPainter widgets live and persist to `config.json` |
 | Qt message filtering | Custom handler silences `QFont::fromString` KDE noise |
 
 #### Return Values of `open_crop_editor()`
@@ -538,8 +589,8 @@ kdam_backup_YYYYMMDD_HHMMSS.tar.gz
 | `_complete_image_name` | Registered image names/paths + filesystem paths |
 | `_complete_configured_dirs` | Directories in current config |
 | `_complete_command_name` | Top-level kdam commands |
-| `_complete_config_key` | Valid `rotation.*` keys |
-| `_complete_config_value` | Valid values for a given config key |
+| `_complete_config_key` | Valid `rotation.*` and `editor.*` keys |
+| `_complete_config_value` | Valid values for a given config key (rotation options, presets, hex samples) |
 
 ---
 
@@ -583,9 +634,9 @@ The root group is the Click entry point: `kdam = "kdam.cli:cli"`.
 | Sub-command | Description |
 |-------------|-------------|
 | `config show` | Print full config as JSON |
-| `config set <key> <value>` | Validate and set rotation config fields; auto-reload systemd timer if active |
+| `config set <key> <value>` | Validate and set `rotation.*` or `editor.*` config fields; auto-reload systemd timer on schedule edits |
 
-Config keys: `rotation.mode`, `rotation.order`, `rotation.interval`, `rotation.interval_hours`, `rotation.start_hour`, `rotation.times`, `rotation.weekday`, `rotation.lru_pool_size`
+Config keys: `rotation.mode`, `rotation.order`, `rotation.interval`, `rotation.interval_hours`, `rotation.start_hour`, `rotation.times`, `rotation.weekday`, `rotation.lru_pool_size`, `editor.theme`, `editor.colors`, `editor.color.<part>`
 
 ---
 
@@ -625,6 +676,29 @@ Config keys: `rotation.mode`, `rotation.order`, `rotation.interval`, `rotation.i
 
 ---
 
+### 4.16 [`cli_dedup.py`](kdam/cli_dedup.py) & [`dedup.py`](kdam/dedup.py) — Visual Duplicate Detection
+
+**Responsibility:** Detect exact and crop/scale/flip-invariant duplicate images across registered libraries, external directories, and wildcards without false-matching distinct photos of the same person.
+
+#### Sub-commands (`_DedupGroup` routes bare arguments to `scan`)
+
+| Sub-command | Description |
+|-------------|-------------|
+| `dedup [scan] [targets...] [-d dir] [-L depth] [-s strict\|balanced\|relaxed] [--exact-only] [-i]` | Run duplicate scan with Rich live progress bars and optional auto/interactive resolution |
+| `dedup ignore <img1> <img2>` | Persist pair whitelist edge in `dedup.db` |
+| `dedup unignore <img1> <img2>` | Remove pair whitelist edge |
+| `dedup ignored` | Display table of all whitelisted pairs |
+| `dedup stats` | Show cached fingerprint counts, DB size, and ignored-pair count |
+| `dedup prune` | Evict stale entries for missing files from `dedup.db` |
+
+#### 3-Stage Matching Pipeline
+
+1. **Exact Digest**: Group identical `(file_size, BLAKE2b)` files in $O(N)$.
+2. **Multi-View Hash Candidate Index (`DedupDB`)**: Compute 10 crops/views (`full`, `flip`, `center80`, `center65`, `h_center75`, `v_center75`, `left80`, `right80`, `top80`, `bottom80`) of 64-bit `dHash` + `pHash`, cached in SQLite WAL (`~/.kde-avatar-manager/dedup.db`), searched via Multi-Index Hashing + vectorized NumPy / compiled `_dedup_accel.c` (`gcc -O3 -mpopcnt`).
+3. **Geometric Verification**: OpenCV ORB keypoints + `estimateAffinePartial2D` RANSAC + aligned-overlap normalized cross-correlation (NCC) & gradient correlation to distinguish true crops/re-encodes from different poses.
+
+---
+
 ## 5. Data Model
 
 ```mermaid
@@ -660,6 +734,10 @@ erDiagram
         string frozen_until
         list deck
     }
+    EDITOR_CONFIG {
+        string theme
+        dict colors
+    }
     IMAGE_REGISTRY {
         json images_dot_json
     }
@@ -673,11 +751,16 @@ erDiagram
         string last_used
         bool suspended_by_dir
     }
+    DEDUP_DB {
+        sqlite images
+        sqlite ignored_pairs
+    }
 
     CONFIG ||--|| ROTATION_CONFIG : "rotation"
     CONFIG ||--o{ DIRECTORY : "directories"
     CONFIG ||--|| PANIC_CONFIG : "panic"
     CONFIG ||--|| STATE : "state"
+    CONFIG ||--|| EDITOR_CONFIG : "editor"
     IMAGE_REGISTRY ||--o{ IMAGE_ENTRY : "keyed by abs path"
 ```
 
@@ -748,26 +831,30 @@ sequenceDiagram
 sequenceDiagram
     participant CLI as kdam add / configure
     participant E as editor.py
+    participant C as config.py
     participant QA as QApplication
     participant W as CropEditorWindow
     participant IC as ImageCropWidget
     participant CP as CirclePreview
+    participant LS as LiquidGlassSlider
     participant PIL as Pillow
 
-    CLI->>E: open_crop_editor(path, initial_crop)
+    CLI->>E: open_crop_editor(path, initial_crop, progress)
     E->>PIL: Image.open(path)
-    E->>PIL: resize to display_pm (≤1800px)
-    E->>PIL: resize to fast_src (≤800px, for preview)
+    E->>PIL: resize display_pm (≤1800px) + fast_src (≤800px)
+    E->>C: load_config().editor (theme + custom colors)
     E->>QA: QApplication.instance() or new
-    E->>W: CropEditorWindow(path, initial_crop)
-    W->>IC: ImageCropWidget(pil_image, display_pm)
-    W->>CP: CirclePreview(fast_src, fast_scale)
+    E->>W: CropEditorWindow(path, initial_crop, progress)
+    W->>IC: ImageCropWidget(pil_image, display_pm, palette)
+    W->>CP: CirclePreview(fast_src, fast_scale, palette)
+    W->>LS: LiquidGlassSlider(palette)
     W->>QA: show() + exec_()
-    IC->>IC: User drags/resizes crop
+    IC->>IC: User drags box / corners / wheel (dirty rects)
     IC-->>CP: crop_changed signal
-    CP->>PIL: crop fast_src (throttled 30fps)
-    CP->>CP: paintEvent (circular mask)
-    W->>W: _save() on Enter/Save button
+    IC-->>LS: smooth 60fps pill animation
+    CP->>CP: paintEvent (cached QPixmap blit + circle clip)
+    W->>C: save_config() if Theme customized via 🎨 Theme
+    W->>W: _save() on Enter / Save Crop button
     W-->>E: result_crop = {x, y, size}
     E-->>CLI: dict | None | EDITOR_QUIT
 ```
@@ -800,8 +887,10 @@ flowchart LR
 
 ```
 ~/.kde-avatar-manager/          (mode 0700)
-├── config.json                 # Full Config dataclass (rotation, dirs, panic, state)
+├── config.json                 # Config dataclass (rotation, dirs, panic, state, editor)
 ├── images.json                 # ImageDB: abs_path → ImageEntry
+├── dedup.db                    # SQLite WAL perceptual hash cache & ignored_pairs
+├── _dedup_accel.so             # Optional compiled C POPCNT library (built on demand)
 ├── backup.png                  # Snapshot of original KDE avatar (panic fallback)
 ├── .lock                       # Advisory fcntl lock file
 ├── .last_error_notify          # Timestamp of last error notification (rate limiter)
@@ -856,12 +945,11 @@ KDAM generates its own user-scoped systemd units in `~/.config/systemd/user/`:
 ```ini
 [Unit]
 Description=KDE Avatar Auto-Rotator
-After=graphical-session.target
-Wants=graphical-session.target
+After=plasma-plasmashell.service
+Wants=plasma-plasmashell.service
 
 [Service]
 Type=oneshot
-ExecStartPre=/bin/sleep 5
 ExecStart=/home/user/.local/bin/kdam next --quiet
 ```
 
@@ -967,6 +1055,14 @@ kdam
 │   ├── edit
 │   └── show
 │
+├── dedup
+│   ├── scan [targets...] [-d dir] [-L depth] [-s strict|balanced|relaxed] [--exact-only] [-i]
+│   ├── ignore <img1> <img2>
+│   ├── unignore <img1> <img2>
+│   ├── ignored
+│   ├── stats
+│   └── prune
+│
 └── backup
     ├── create [path] [--no-images] [--config-only]
     ├── info <archive>
@@ -984,12 +1080,14 @@ flowchart TD
     cli_dirs["cli_dirs.py"]
     cli_panic["cli_panic.py"]
     cli_backup["cli_backup.py"]
+    cli_dedup["cli_dedup.py"]
     shared["_cli_shared.py"]
     config["config.py"]
     db["db.py"]
     scanner["scanner.py"]
     rotator["rotator.py"]
     editor["editor.py"]
+    dedup["dedup.py"]
     kde["kde.py"]
     notify["notify.py"]
     backup["backup.py"]
@@ -1002,12 +1100,16 @@ flowchart TD
     cli --> editor
 
     cli_config --> shared
+    cli_config --> config
     cli_dirs --> shared
     cli_dirs --> config
     cli_panic --> shared
     cli_panic --> kde
     cli_backup --> backup
     cli_backup --> shared
+    cli_dedup --> dedup
+    cli_dedup --> shared
+    cli_dedup --> db
 
     shared --> config
     shared --> db
@@ -1025,10 +1127,15 @@ flowchart TD
     scanner --> db
     backup --> config
     backup --> db
+    editor --> config
+    dedup --> config
+    dedup --> db
+    dedup --> scanner
 
     editor --> PIL["Pillow\nPyQt5"]
     rotator --> PIL
     scanner --> PIL
+    dedup --> cv2np["Pillow / OpenCV\nNumPy / SQLite"]
     kde --> dbus["dbus-python"]
     notify --> notifysend["notify-send\n(subprocess)"]
     cli --> click["click\nrich"]
@@ -1040,8 +1147,10 @@ flowchart TD
 |---------|---------|----------|
 | `click` | ≥ 8.0 | CLI framework, argument parsing, shell completion |
 | `Pillow` | ≥ 9.0 | Image open/crop/resize/verify |
-| `rich` | ≥ 12.0 | Rich terminal output (tables, panels, colors) |
-| `PyQt5` | ≥ 5.15 | Crop editor GUI |
+| `numpy` | ≥ 1.24 | Vectorized bit-popcount & hash comparisons in `dedup` |
+| `opencv-python-headless` | ≥ 4.8 | ORB feature matching & RANSAC geometric proof in `dedup` |
+| `rich` | ≥ 12.0 | Rich terminal output (tables, panels, progress bars, colors) |
+| `PyQt5` | ≥ 5.15 | Crop editor studio GUI |
 | `dbus-python` | any | D-Bus connection to `org.freedesktop.Accounts` |
 
 ---
@@ -1052,11 +1161,12 @@ Located in [`tests/`](tests/), using `pytest` + `hypothesis`.
 
 | Test File | Coverage Area |
 |-----------|--------------|
-| `test_config.py` | Config load/save, corrupt handling, dataclass round-trips |
+| `test_config.py` | Config & EditorConfig load/save, corrupt handling, `editor.*` CLI validation |
 | `test_db.py` | ImageDB CRUD, stale detection, atomic save |
 | `test_scanner.py` | Directory walking, image validation, new/stale detection |
 | `test_rotator.py` | All selection orders, freeze logic, process_image, error rate-limiter |
-| `test_editor.py` | CropEditorWindow, ImageCropWidget, EDITOR_QUIT sentinel |
+| `test_editor.py` | CropEditorWindow, LiquidGlassSlider, themes/QSS, corner drag continuity, EDITOR_QUIT |
+| `test_dedup.py` | 3-stage duplicate detection, target collection, ignore whitelist, dedup CLI |
 | `test_cli.py` | CLI command smoke tests |
 | `test_cli_extended.py` | Extended CLI scenarios |
 | `test_backup.py` | Create/restore cycle, path remapping, conflict handling |
@@ -1079,7 +1189,8 @@ Located in [`tests/`](tests/), using `pytest` + `hypothesis`.
 | Language | Python 3.11+ |
 | CLI framework | [Click](https://click.palletsprojects.com/) ≥ 8.0 |
 | Terminal UI | [Rich](https://rich.readthedocs.io/) ≥ 12.0 |
-| Image processing | [Pillow](https://pillow.readthedocs.io/) ≥ 9.0 |
+| Image processing | [Pillow](https://pillow.readthedocs.io/) ≥ 9.0, [OpenCV](https://opencv.org/) ≥ 4.8, [NumPy](https://numpy.org/) ≥ 1.24 |
+| Dedup index & accel | SQLite WAL (`dedup.db`) + optional compiled C (`_dedup_accel.c` / `-mpopcnt`) |
 | Crop editor GUI | [PyQt5](https://riverbankcomputing.com/software/pyqt/) ≥ 5.15 |
 | KDE D-Bus integration | [dbus-python](https://dbus.freedesktop.org/doc/dbus-python/) |
 | Desktop notifications | `notify-send` (subprocess, optional) |
@@ -1088,5 +1199,5 @@ Located in [`tests/`](tests/), using `pytest` + `hypothesis`.
 | Build system | setuptools ≥ 61 (`pyproject.toml`) |
 | Testing | pytest ≥ 7.0 + hypothesis ≥ 6.0 |
 | Type checking | mypy ≥ 1.0 |
-| Linting | ruff (E, F, I, B, UP rules) |
-| CI | GitHub Actions (`.github/workflows/ci.yml`) |
+| Linting & formatting | ruff (`E`, `F`, `I`, `B`, `UP` + `ruff format`) |
+| CI | GitHub Actions (`.github/workflows/ci.yml` — Python 3.11 / 3.12 / 3.13 + `xvfb`) |
